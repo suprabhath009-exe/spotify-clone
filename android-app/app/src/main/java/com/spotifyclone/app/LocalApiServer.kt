@@ -1,0 +1,337 @@
+package com.spotifyclone.app
+
+import android.content.Context
+import fi.iki.elonen.NanoHTTPD
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+import java.util.concurrent.Executors
+
+class LocalApiServer(
+    private val context: Context,
+    private val db: SpotifyDbHelper,
+    private val yt: YouTubeEngine,
+    port: Int = 0
+) : NanoHTTPD("127.0.0.1", port) {
+
+    private val prefetchExecutor = Executors.newFixedThreadPool(3)
+
+    private fun jsonResp(obj: Any, status: Response.Status = Response.Status.OK): Response {
+        return newFixedLengthResponse(status, "application/json; charset=utf-8", obj.toString())
+    }
+
+    private fun errorResp(msg: String, status: Response.Status = Response.Status.INTERNAL_ERROR): Response {
+        return jsonResp(JSONObject().put("detail", msg), status)
+    }
+
+    private fun readBodyJson(session: IHTTPSession): JSONObject {
+        val map = HashMap<String, String>()
+        session.parseBody(map)
+        val raw = map["postData"] ?: "{}"
+        return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    }
+
+    override fun serve(session: IHTTPSession): Response {
+        val uri = session.uri ?: "/"
+        val method = session.method
+        val params = session.parms
+
+        return try {
+            if (uri.startsWith("/api/")) {
+                handleApi(uri, method, params, session)
+            } else {
+                serveFrontendAsset(uri)
+            }
+        } catch (t: Throwable) {
+            errorResp(t.message ?: "Server error")
+        }
+    }
+
+    private fun serveFrontendAsset(uri: String): Response {
+        val relPath = when {
+            uri == "/" || uri.isEmpty() -> "frontend/index.html"
+            uri.startsWith("/static/") -> "frontend/" + uri.removePrefix("/static/")
+            else -> "frontend/" + uri.trimStart('/')
+        }
+
+        val mime = when {
+            relPath.endsWith(".html") -> "text/html; charset=utf-8"
+            relPath.endsWith(".css") -> "text/css; charset=utf-8"
+            relPath.endsWith(".js") -> "application/javascript; charset=utf-8"
+            relPath.endsWith(".json") -> "application/json; charset=utf-8"
+            relPath.endsWith(".svg") -> "image/svg+xml"
+            relPath.endsWith(".png") -> "image/png"
+            else -> "application/octet-stream"
+        }
+
+        return try {
+            val stream: InputStream = context.assets.open(relPath)
+            newChunkedResponse(Response.Status.OK, mime, stream)
+        } catch (_: Exception) {
+            // SPA fallback
+            val indexStream = context.assets.open("frontend/index.html")
+            newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", indexStream)
+        }
+    }
+
+    private fun handleApi(
+        uri: String,
+        method: Method,
+        params: Map<String, String>,
+        session: IHTTPSession
+    ): Response {
+        // Health
+        if (uri == "/api/health") {
+            return jsonResp(JSONObject().put("status", "ok"))
+        }
+
+        // Home, Search, Moods, Charts, Artist, Album, Playlist, Radio, Lyrics
+        if (uri == "/api/home" && method == Method.GET) {
+            val country = params["country"] ?: "US"
+            return jsonResp(yt.getHome(country, db))
+        }
+        if (uri == "/api/search/suggestions" && method == Method.GET) {
+            val q = params["q"].orEmpty()
+            return jsonResp(JSONObject().put("suggestions", yt.getSearchSuggestions(q)))
+        }
+        if (uri == "/api/search" && method == Method.GET) {
+            val q = params["q"].orEmpty()
+            val filter = params["filter"] ?: "all"
+            val limit = (params["limit"]?.toIntOrNull() ?: 20).coerceIn(1, 50)
+            return jsonResp(yt.search(q, filter, limit))
+        }
+        if (uri == "/api/moods" && method == Method.GET) {
+            return jsonResp(yt.getMoods())
+        }
+        if (uri == "/api/moods/playlists" && method == Method.GET) {
+            val p = params["params"].orEmpty()
+            return jsonResp(JSONObject().put("playlists", yt.getMoodPlaylists(p)))
+        }
+        if (uri == "/api/charts" && method == Method.GET) {
+            val country = params["country"] ?: "US"
+            return jsonResp(yt.getCharts(country))
+        }
+        if (uri.startsWith("/api/artist/") && method == Method.GET) {
+            val id = uri.removePrefix("/api/artist/")
+            return jsonResp(yt.getArtist(id))
+        }
+        if (uri.startsWith("/api/album/") && method == Method.GET) {
+            val id = uri.removePrefix("/api/album/")
+            return jsonResp(yt.getAlbum(id))
+        }
+        if (uri.startsWith("/api/yt-playlist/") && method == Method.GET) {
+            val id = uri.removePrefix("/api/yt-playlist/")
+            return jsonResp(yt.getYtPlaylist(id))
+        }
+        if (uri.startsWith("/api/radio/") && method == Method.GET) {
+            val vid = uri.removePrefix("/api/radio/")
+            val limit = (params["limit"]?.toIntOrNull() ?: 25).coerceIn(1, 50)
+            return jsonResp(JSONObject().put("tracks", yt.getSmartNextTracks(vid, db, limit)))
+        }
+        if (uri.startsWith("/api/lyrics/") && method == Method.GET) {
+            val vid = uri.removePrefix("/api/lyrics/")
+            val title = params["title"].orEmpty()
+            val artist = params["artist"].orEmpty()
+            return jsonResp(yt.getLyrics(vid, title, artist))
+        }
+
+        // Prefetch & Learning
+        if (uri.startsWith("/api/prefetch/") && method == Method.POST) {
+            val vid = uri.removePrefix("/api/prefetch/")
+            val quality = params["quality"] ?: "high"
+            prefetchExecutor.submit {
+                runCatching { yt.extractStreamInfo(vid, quality, false) }
+            }
+            return jsonResp(JSONObject().put("ok", true).put("video_id", vid))
+        }
+        if (uri == "/api/learn/signal" && method == Method.POST) {
+            val body = readBodyJson(session)
+            val track = body.optJSONObject("track") ?: JSONObject()
+            val sig = body.optString("signal_type", "play")
+            val prev = body.optString("prev_video_id")
+            db.recordLearningSignal(track, sig, prev)
+            return jsonResp(JSONObject().put("ok", true))
+        }
+
+        // Stream proxy (supports offline downloads + HTTP 206 Range requests)
+        if (uri.startsWith("/api/stream/") && method == Method.GET) {
+            val vid = uri.removePrefix("/api/stream/")
+            val quality = params["quality"] ?: "high"
+            val videoMode = params["video"] == "true"
+            return handleStreamProxy(vid, quality, videoMode, session)
+        }
+
+        // Library & Profile
+        if (uri == "/api/library" && method == Method.GET) {
+            return jsonResp(db.getLibrarySnapshot())
+        }
+        if (uri == "/api/profile" && method == Method.PUT) {
+            val body = readBodyJson(session)
+            return jsonResp(db.updateProfile(body))
+        }
+
+        // Playlists CRUD
+        if (uri == "/api/playlists" && method == Method.GET) {
+            return jsonResp(JSONObject().put("playlists", db.listPlaylists()))
+        }
+        if (uri == "/api/playlists" && method == Method.POST) {
+            val body = readBodyJson(session)
+            val pl = db.createPlaylist(body) ?: return errorResp("Failed to create playlist")
+            return jsonResp(pl)
+        }
+        if (uri.startsWith("/api/playlists/")) {
+            val rest = uri.removePrefix("/api/playlists/")
+            val parts = rest.split("/")
+            val pid = parts[0]
+            if (parts.size == 1) {
+                return when (method) {
+                    Method.GET -> db.getPlaylist(pid)?.let { jsonResp(it) } ?: errorResp("Not found", Response.Status.NOT_FOUND)
+                    Method.PATCH -> db.updatePlaylist(pid, readBodyJson(session))?.let { jsonResp(it) } ?: errorResp("Not found", Response.Status.NOT_FOUND)
+                    Method.DELETE -> jsonResp(JSONObject().put("deleted", db.deletePlaylist(pid)))
+                    else -> errorResp("Method not allowed", Response.Status.METHOD_NOT_ALLOWED)
+                }
+            }
+            if (parts.size == 2 && parts[1] == "tracks" && method == Method.POST) {
+                val track = readBodyJson(session)
+                return db.addTrackToPlaylist(pid, track)?.let { jsonResp(it) } ?: errorResp("Not found", Response.Status.NOT_FOUND)
+            }
+            if (parts.size == 3 && parts[1] == "tracks" && method == Method.DELETE) {
+                val eid = parts[2].toIntOrNull() ?: 0
+                return db.removeTrackFromPlaylist(pid, eid)?.let { jsonResp(it) } ?: errorResp("Not found", Response.Status.NOT_FOUND)
+            }
+            if (parts.size == 2 && parts[1] == "reorder" && method == Method.PUT) {
+                val body = readBodyJson(session)
+                val ids = body.optJSONArray("entry_ids") ?: JSONArray()
+                return db.reorderPlaylistTracks(pid, ids)?.let { jsonResp(it) } ?: errorResp("Not found", Response.Status.NOT_FOUND)
+            }
+            if (parts.size == 2 && parts[1] == "export" && method == Method.GET) {
+                return db.getPlaylist(pid)?.let { jsonResp(it) } ?: errorResp("Not found", Response.Status.NOT_FOUND)
+            }
+        }
+
+        // Likes, Albums, Artists, Saved Playlists
+        if (uri == "/api/likes/toggle" && method == Method.POST) {
+            return jsonResp(db.toggleLikeTrack(readBodyJson(session)))
+        }
+        if (uri == "/api/albums/toggle" && method == Method.POST) {
+            return jsonResp(db.toggleSaveAlbum(readBodyJson(session)))
+        }
+        if (uri == "/api/artists/toggle" && method == Method.POST) {
+            return jsonResp(db.toggleFollowArtist(readBodyJson(session)))
+        }
+        if (uri == "/api/saved-playlists/toggle" && method == Method.POST) {
+            return jsonResp(db.toggleSavePlaylist(readBodyJson(session)))
+        }
+
+        // History & Stats
+        if (uri == "/api/history" && method == Method.POST) {
+            val body = readBodyJson(session)
+            val track = body.optJSONObject("track") ?: JSONObject()
+            db.recordPlay(track, body.optString("context_type"), body.optString("context_id"))
+            return jsonResp(JSONObject().put("ok", true))
+        }
+        if (uri == "/api/history" && method == Method.GET) {
+            val limit = params["limit"]?.toIntOrNull() ?: 30
+            return jsonResp(JSONObject().put("recent", db.getRecentHistory(limit)))
+        }
+        if (uri == "/api/stats" && method == Method.GET) {
+            return jsonResp(db.getListeningStats())
+        }
+
+        // Offline Downloads
+        if (uri == "/api/downloads" && method == Method.POST) {
+            val track = readBodyJson(session)
+            val vid = track.optString("video_id")
+            db.getDownload(vid)?.let { return jsonResp(it) }
+            val (path, mime, size) = yt.downloadTrackAudio(vid, db.downloadsDir)
+            val saved = db.saveDownload(track, path, mime, size) ?: return errorResp("Save failed")
+            return jsonResp(saved)
+        }
+        if (uri.startsWith("/api/downloads/") && method == Method.DELETE) {
+            val vid = uri.removePrefix("/api/downloads/")
+            return jsonResp(JSONObject().put("deleted", db.deleteDownload(vid)))
+        }
+
+        return errorResp("Not found", Response.Status.NOT_FOUND)
+    }
+
+    private fun handleStreamProxy(
+        videoId: String,
+        quality: String,
+        videoMode: Boolean,
+        session: IHTTPSession
+    ): Response {
+        if (!videoMode) {
+            val dl = db.getDownload(videoId)
+            if (dl != null) {
+                val file = File(dl.optString("file_path"))
+                if (file.exists()) {
+                    val mime = dl.optString("mime_type", "audio/mp4")
+                    return serveFileWithRange(file, mime, session.headers["range"])
+                }
+            }
+        }
+
+        var resolved = yt.extractStreamInfo(videoId, quality, videoMode)
+        val rangeHeader = session.headers["range"]
+
+        fun openUpstream(url: String): okhttp3.Response {
+            val reqB = Request.Builder()
+                .url(url)
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+            if (!rangeHeader.isNullOrEmpty()) reqB.header("Range", rangeHeader)
+            return yt.httpClient.newCall(reqB.build()).execute()
+        }
+
+        var upstream = openUpstream(resolved.streamUrl)
+        if (upstream.code in listOf(403, 404, 410)) {
+            upstream.close()
+            yt.invalidateStream(videoId)
+            resolved = yt.extractStreamInfo(videoId, quality, videoMode)
+            upstream = openUpstream(resolved.streamUrl)
+        }
+
+        if (upstream.code >= 400) {
+            val code = upstream.code
+            upstream.close()
+            return errorResp("Upstream HTTP $code", Response.Status.INTERNAL_ERROR)
+        }
+
+        val status = if (upstream.code == 206) Response.Status.PARTIAL_CONTENT else Response.Status.OK
+        val contentType = upstream.header("Content-Type") ?: resolved.mimeType
+        val contentLength = upstream.header("Content-Length")?.toLongOrNull() ?: -1L
+        val stream = upstream.body?.byteStream()
+
+        val resp = if (contentLength > 0 && stream != null) {
+            newFixedLengthResponse(status, contentType, stream, contentLength)
+        } else {
+            newChunkedResponse(status, contentType, stream)
+        }
+        resp.addHeader("Accept-Ranges", "bytes")
+        upstream.header("Content-Range")?.let { resp.addHeader("Content-Range", it) }
+        return resp
+    }
+
+    private fun serveFileWithRange(file: File, mime: String, rangeHeader: String?): Response {
+        val len = file.length()
+        if (rangeHeader.isNullOrEmpty() || !rangeHeader.startsWith("bytes=")) {
+            return newFixedLengthResponse(Response.Status.OK, mime, FileInputStream(file), len).apply {
+                addHeader("Accept-Ranges", "bytes")
+            }
+        }
+        val parts = rangeHeader.removePrefix("bytes=").split("-")
+        val start = parts[0].toLongOrNull() ?: 0L
+        val end = parts.getOrNull(1)?.toLongOrNull() ?: (len - 1)
+        val clampedEnd = end.coerceAtMost(len - 1)
+        val chunkLen = (clampedEnd - start + 1).coerceAtLeast(0L)
+        val fis = FileInputStream(file)
+        fis.skip(start)
+        return newFixedLengthResponse(Response.Status.PARTIAL_CONTENT, mime, fis, chunkLen).apply {
+            addHeader("Accept-Ranges", "bytes")
+            addHeader("Content-Range", "bytes $start-$clampedEnd/$len")
+        }
+    }
+}
