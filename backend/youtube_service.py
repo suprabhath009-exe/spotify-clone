@@ -533,6 +533,16 @@ def get_smart_next_tracks(video_id: str, learning_ctx: Dict[str, Any], limit: in
                 3.0,
             )
 
+    # 3. Blend in fresh discovery tracks from current trending charts so next songs stay new
+    try:
+        chart_tracks = get_charts("US").get("tracks", [])
+        for tr in chart_tracks[:6]:
+            vid = tr.get("video_id")
+            if vid and vid != video_id and vid not in candidates and vid not in recent_set:
+                candidates[vid] = (tr, 4.2)
+    except Exception:
+        pass
+
     # Score all candidates
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for vid, (track, base_score) in candidates.items():
@@ -601,9 +611,26 @@ def get_home_feed(country: str = "US", recent_history: Optional[List[Dict[str, A
     if seed_vid:
         made_for_you = get_radio_tracks(seed_vid, limit=14)
 
+    # Fresh new song suggestions seeded from current Trending tracks (excluding already-trending & recently played)
+    trending_ids = {t["video_id"] for t in charts["tracks"]}
+    recent_ids = {r["video_id"] for r in (recent_history or [])}
+    trending_suggestions: List[Dict[str, Any]] = []
+    seen_sugg = set(trending_ids | recent_ids)
+    for seed_tr in charts["tracks"][:3]:
+        for cand in get_radio_tracks(seed_tr["video_id"], limit=10):
+            vid = cand["video_id"]
+            if vid not in seen_sugg:
+                seen_sugg.add(vid)
+                trending_suggestions.append(cand)
+            if len(trending_suggestions) >= 12:
+                break
+        if len(trending_suggestions) >= 12:
+            break
+
     return {
         "quick_picks": charts["tracks"][:6],
         "trending_tracks": charts["tracks"][:15],
+        "trending_suggestions": trending_suggestions[:12],
         "top_artists": charts["artists"][:12],
         "chart_playlists": charts["playlists"][:10],
         "featured_playlists": unique_featured[:16],

@@ -237,6 +237,9 @@ function updatePlayerBar() {
       : esc(t.artist);
     const liked = state.likedIds.has(t.video_id);
     likeBtn.classList.toggle("liked", liked);
+    document.getElementById("fs-btn-like")?.classList.toggle("liked", liked);
+    const dlBtnFs = document.getElementById("fs-btn-download");
+    if (dlBtnFs) dlBtnFs.textContent = state.downloadedIds.has(t.video_id) ? "Downloaded ✓" : "Download";
     offlineBadge.classList.toggle("hidden", !state.downloadedIds.has(t.video_id));
     document.title = state.isPlaying ? `${t.title} • ${t.artist}` : "Spotify — Web Player";
 
@@ -254,7 +257,8 @@ function updatePlayerBar() {
 
   document.getElementById("icon-play").classList.toggle("hidden", state.isPlaying);
   document.getElementById("icon-pause").classList.toggle("hidden", !state.isPlaying);
-  document.getElementById("fs-btn-play").textContent = state.isPlaying ? "⏸" : "▶";
+  document.getElementById("fs-icon-play")?.classList.toggle("hidden", state.isPlaying);
+  document.getElementById("fs-icon-pause")?.classList.toggle("hidden", !state.isPlaying);
   document.getElementById("mini-play").textContent = state.isPlaying ? "⏸" : "▶";
 
   document.getElementById("btn-shuffle").classList.toggle("active", state.shuffle);
@@ -263,6 +267,7 @@ function updatePlayerBar() {
   repBtn.classList.toggle("active", state.repeatMode !== "off");
   document.getElementById("repeat-one-badge").classList.toggle("hidden", state.repeatMode !== "one");
   document.getElementById("fs-btn-repeat").classList.toggle("active", state.repeatMode !== "off");
+  document.getElementById("fs-repeat-one-badge")?.classList.toggle("hidden", state.repeatMode !== "one");
   document.getElementById("btn-video-mode").classList.toggle("active", state.videoMode);
 }
 
@@ -282,6 +287,8 @@ function updateProgressUi() {
   document.getElementById("fs-elapsed").textContent = formatTime(cur);
   document.getElementById("fs-total").textContent = formatTime(dur);
   document.getElementById("fs-seek-fill").style.width = `${pct}%`;
+  const mobProg = document.getElementById("mob-player-progress-fill");
+  if (mobProg) mobProg.style.width = `${pct}%`;
   const fsSlider = document.getElementById("fs-seek-slider");
   if (document.activeElement !== fsSlider) {
     fsSlider.value = Math.round(pct * 10);
@@ -340,6 +347,18 @@ function updateNavButtons() {
   const route = currentRoute().route;
   document.getElementById("btn-home").classList.toggle("active", route === "home");
   document.getElementById("btn-lyrics").classList.toggle("active", route === "lyrics");
+
+  const libOpen = document.body.classList.contains("mobile-lib-open");
+  const activeMob = libOpen
+    ? "library"
+    : route === "search" || route === "mood"
+    ? "search"
+    : route === "liked"
+    ? "favorites"
+    : "home";
+  document.querySelectorAll("[data-mob-nav]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mobNav === activeMob);
+  });
 }
 
 function updateVolumeUi() {
@@ -907,6 +926,24 @@ function bindGlobalEvents() {
   document.getElementById("fs-btn-prev").onclick = () => playPrev();
   document.getElementById("fs-btn-shuffle").onclick = toggleShuffle;
   document.getElementById("fs-btn-repeat").onclick = cycleRepeat;
+  document.getElementById("fs-btn-like").onclick = () => {
+    if (state.currentTrack) toggleLike(state.currentTrack);
+  };
+  document.getElementById("fs-btn-add-pl").onclick = () => {
+    if (state.currentTrack) openAddToPlaylistModal(state.currentTrack);
+  };
+  document.getElementById("fs-btn-eq").onclick = openEqualizerModal;
+  document.getElementById("fs-btn-toggle-lyrics").onclick = () => {
+    const ov = document.getElementById("fullscreen-overlay");
+    const active = ov.classList.toggle("show-mob-lyrics");
+    document.getElementById("fs-btn-toggle-lyrics").classList.toggle("active", active);
+  };
+  document.getElementById("fs-btn-radio").onclick = () => {
+    if (state.currentTrack) startSongRadio(state.currentTrack.video_id, `${state.currentTrack.title} Radio`);
+  };
+  document.getElementById("fs-btn-download").onclick = () => {
+    if (state.currentTrack) toggleDownload(state.currentTrack);
+  };
 
   document.getElementById("btn-mini-player").onclick = () => {
     state.miniPlayerOpen = !state.miniPlayerOpen;
@@ -1380,20 +1417,133 @@ function bindGlobalEvents() {
     return false;
   };
 
-  // Mobile bottom nav
+  // Mobile floating bottom tab bar (Home, Search, Library, Favorites)
   document.querySelectorAll("[data-mob-nav]").forEach((btn) => {
     btn.onclick = () => {
       const target = btn.dataset.mobNav;
+      if (target === "library") {
+        document.body.classList.toggle("mobile-lib-open");
+        updateNavButtons();
+        return;
+      }
       document.body.classList.remove("mobile-lib-open");
       if (target === "home") navigate("home");
       else if (target === "search") {
         navigate("search", { q: state.searchQuery });
-        setTimeout(() => document.getElementById("global-search-input")?.focus(), 100);
-      } else if (target === "library") {
-        document.body.classList.add("mobile-lib-open");
-      } else if (target === "charts") navigate("charts");
-      else if (target === "stats") navigate("stats");
+        setTimeout(() => document.getElementById("mobile-search-input")?.focus(), 120);
+      } else if (target === "favorites") {
+        navigate("liked");
+      }
+      updateNavButtons();
     };
+  });
+
+  // Mobile Search input inside Search view
+  let mobSearchTimer = null;
+  document.addEventListener("input", (e) => {
+    if (e.target.id === "mobile-search-input") {
+      const val = e.target.value;
+      clearTimeout(mobSearchTimer);
+      mobSearchTimer = setTimeout(() => {
+        navigate("search", { q: val, filter: state.searchFilter }, true);
+      }, 420);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.target.id === "mobile-search-input" && e.key === "Enter") {
+      clearTimeout(mobSearchTimer);
+      navigate("search", { q: e.target.value, filter: state.searchFilter }, true);
+    }
+  });
+  document.addEventListener("click", (e) => {
+    if (e.target.id === "btn-mob-clear-search") {
+      state.searchQuery = "";
+      navigate("search", { q: "" }, true);
+    }
+  });
+
+  // Touch drag & swipe on floating mini player bar (tap/swipe-up = fullscreen, swipe-left/right = next/prev)
+  const playerBar = document.querySelector(".player-bar");
+  if (playerBar) {
+    let sx = 0, sy = 0, dx = 0, dy = 0, tracking = false;
+    playerBar.addEventListener("touchstart", (e) => {
+      if (window.innerWidth > 768 || e.target.closest("button") || e.target.closest("input")) return;
+      sx = e.touches[0].clientX;
+      sy = e.touches[0].clientY;
+      dx = 0;
+      dy = 0;
+      tracking = true;
+      playerBar.style.transition = "none";
+    }, { passive: true });
+    playerBar.addEventListener("touchmove", (e) => {
+      if (!tracking) return;
+      dx = e.touches[0].clientX - sx;
+      dy = e.touches[0].clientY - sy;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        playerBar.style.transform = `translateX(${Math.max(-90, Math.min(90, dx))}px)`;
+      } else if (dy < 0) {
+        playerBar.style.transform = `translateY(${Math.max(-50, dy * 0.5)}px)`;
+      }
+    }, { passive: true });
+    playerBar.addEventListener("touchend", () => {
+      if (!tracking) return;
+      tracking = false;
+      playerBar.style.transition = "transform 0.2s ease";
+      playerBar.style.transform = "";
+      if (dx < -55) playNext(false);
+      else if (dx > 55) playPrev();
+      else if (dy < -42) toggleFullscreen(true);
+      else if (Math.abs(dx) < 10 && Math.abs(dy) < 10 && state.currentTrack) toggleFullscreen(true);
+    });
+  }
+
+  // Drag down to close Fullscreen Now Playing overlay
+  const fsOverlay = document.getElementById("fullscreen-overlay");
+  if (fsOverlay) {
+    let fsy = 0, fdy = 0, fsDragging = false;
+    fsOverlay.addEventListener("touchstart", (e) => {
+      if (e.target.closest("#fs-lyrics-col") || e.target.closest("input") || e.target.closest("button")) return;
+      fsy = e.touches[0].clientY;
+      fdy = 0;
+      fsDragging = true;
+      fsOverlay.style.transition = "none";
+    }, { passive: true });
+    fsOverlay.addEventListener("touchmove", (e) => {
+      if (!fsDragging) return;
+      fdy = e.touches[0].clientY - fsy;
+      if (fdy > 0) {
+        fsOverlay.style.transform = `translateY(${fdy}px)`;
+      }
+    }, { passive: true });
+    fsOverlay.addEventListener("touchend", () => {
+      if (!fsDragging) return;
+      fsDragging = false;
+      fsOverlay.style.transition = "transform 0.22s ease";
+      if (fdy > 90) {
+        fsOverlay.style.transform = "";
+        toggleFullscreen(false);
+      } else {
+        fsOverlay.style.transform = "";
+      }
+    });
+  }
+
+  // Smooth horizontal mouse-drag scroll on carousels
+  let dragScrollTarget = null, dragStartX = 0, dragScrollLeft = 0;
+  document.addEventListener("mousedown", (e) => {
+    const grid = e.target.closest(".card-grid");
+    if (!grid || window.innerWidth > 768) return;
+    dragScrollTarget = grid;
+    dragStartX = e.pageX - grid.offsetLeft;
+    dragScrollLeft = grid.scrollLeft;
+  });
+  document.addEventListener("mousemove", (e) => {
+    if (!dragScrollTarget) return;
+    const x = e.pageX - dragScrollTarget.offsetLeft;
+    dragScrollTarget.scrollLeft = dragScrollLeft - (x - dragStartX) * 1.3;
+  });
+  document.addEventListener("mouseup", () => {
+    dragScrollTarget = null;
   });
 }
 

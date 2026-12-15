@@ -811,6 +811,19 @@ class YouTubeEngine {
             }
         }
 
+        // Blend in fresh discovery tracks from current trending charts so next songs stay new
+        runCatching {
+            val charts = getCharts("US")
+            val chartTracks = charts.optJSONArray("tracks") ?: JSONArray()
+            for (i in 0 until minOf(6, chartTracks.length())) {
+                val tr = chartTracks.getJSONObject(i)
+                val vid = tr.optString("video_id")
+                if (vid.isNotEmpty() && vid != videoId && !candidates.containsKey(vid) && !ctx.recentIds.contains(vid)) {
+                    candidates[vid] = tr to 4.2
+                }
+            }
+        }
+
         val scored = candidates.map { (vid, pair) ->
             val (track, baseScore) = pair
             val primaryArtist = track.optString("artist").split(",").firstOrNull()?.trim()?.lowercase().orEmpty()
@@ -875,9 +888,30 @@ class YouTubeEngine {
 
         val madeForYou = if (seedVid.isNotEmpty()) getSmartNextTracks(seedVid, db, 12) else JSONArray()
 
+        // Fresh new song suggestions based on current trending songs (excluding already-trending & recent)
+        val excludeIds = mutableSetOf<String>()
+        for (i in 0 until tracks.length()) excludeIds.add(tracks.getJSONObject(i).optString("video_id"))
+        for (i in 0 until recent.length()) excludeIds.add(recent.getJSONObject(i).optString("video_id"))
+        val trendingSuggestions = JSONArray()
+        for (i in 0 until minOf(3, tracks.length())) {
+            val seed = tracks.getJSONObject(i).optString("video_id")
+            if (seed.isEmpty()) continue
+            val related = getWatchRadio(seed, 10)
+            for (cand in related) {
+                val cvid = cand.optString("video_id")
+                if (cvid.isNotEmpty() && !excludeIds.contains(cvid)) {
+                    excludeIds.add(cvid)
+                    trendingSuggestions.put(cand)
+                }
+                if (trendingSuggestions.length() >= 12) break
+            }
+            if (trendingSuggestions.length() >= 12) break
+        }
+
         return JSONObject().apply {
             put("quick_picks", quickPicks)
             put("trending_tracks", tracks)
+            put("trending_suggestions", trendingSuggestions)
             put("top_artists", charts.optJSONArray("artists") ?: JSONArray())
             put("chart_playlists", charts.optJSONArray("playlists") ?: JSONArray())
             put("featured_playlists", featured)

@@ -308,10 +308,22 @@ async function renderHomeView(root) {
       state.homeFilter === "all" || state.homeFilter === "charts"
         ? `
           <div class="section-header">
-            <h2 class="section-title">Trending on YouTube Music</h2>
+            <h2 class="section-title">Trending Now</h2>
             <button class="section-link" data-go-route="charts">Show all</button>
           </div>
           <div class="card-grid">${data.trending_tracks.slice(0, 12).map((t) => renderMediaCard(t)).join("")}</div>
+
+          ${
+            data.trending_suggestions?.length
+              ? `
+                <div class="section-header">
+                  <h2 class="section-title">New Suggestions From Trending</h2>
+                  <span class="section-link" style="cursor:pointer;" data-play-list="${esc(JSON.stringify(data.trending_suggestions))}" data-context-label="New Trending Mix">Play Mix</span>
+                </div>
+                <div class="card-grid">${data.trending_suggestions.slice(0, 12).map((t) => renderMediaCard(t)).join("")}</div>
+              `
+              : ""
+          }
 
           <div class="section-header">
             <h2 class="section-title">Popular Artists</h2>
@@ -372,12 +384,21 @@ async function renderSearchView(root, params = {}) {
   state.searchQuery = q;
   state.searchFilter = filter;
 
+  const mobileSearchHeader = `
+    <div class="mobile-search-bar-box">
+      <svg viewBox="0 0 24 24" width="18" height="18"><path fill="currentColor" d="M10.533 1.279c-5.18 0-9.407 4.14-9.407 9.279s4.226 9.279 9.407 9.279c2.234 0 4.29-.77 5.907-2.058l4.353 4.353a1 1 0 1 0 1.414-1.414l-4.344-4.344a9.157 9.157 0 0 0 2.077-5.816c0-5.14-4.226-9.28-9.407-9.28zm-7.407 9.279c0-4.006 3.302-7.279 7.407-7.279s7.407 3.273 7.407 7.279-3.302 7.279-7.407 7.279-7.407-3.273-7.407-7.279z"/></svg>
+      <input id="mobile-search-input" type="search" value="${esc(q || "")}" placeholder="Search songs, artists, albums..." autocomplete="off" />
+      ${q ? `<button id="btn-mob-clear-search" class="icon-btn-subtle" style="width:24px;height:24px;">✕</button>` : ""}
+    </div>
+  `;
+
   if (!q || !q.trim()) {
-    root.innerHTML = `<h1 class="greeting-title">Browse all</h1><div class="genre-grid">${Array(12).fill('<div class="skeleton" style="height:112px;"></div>').join("")}</div>`;
+    root.innerHTML = `${mobileSearchHeader}<h1 class="greeting-title">Browse all</h1><div class="genre-grid">${Array(12).fill('<div class="skeleton" style="height:112px;"></div>').join("")}</div>`;
     try {
       const moods = await api.getMoods();
       const all = [...(moods["Moods & moments"] || []), ...(moods["Genres"] || [])];
       root.innerHTML = `
+        ${mobileSearchHeader}
         <h1 class="greeting-title">Browse all</h1>
         <div class="genre-grid">
           ${all
@@ -393,7 +414,7 @@ async function renderSearchView(root, params = {}) {
         </div>
       `;
     } catch (err) {
-      root.innerHTML = `<p style="color:#f66;">${esc(err.message)}</p>`;
+      root.innerHTML = `${mobileSearchHeader}<p style="color:#f66;">${esc(err.message)}</p>`;
     }
     return;
   }
@@ -409,6 +430,7 @@ async function renderSearchView(root, params = {}) {
   ];
 
   root.innerHTML = `
+    ${mobileSearchHeader}
     <div class="search-tabs">
       ${tabs.map(([id, label]) => `<button class="filter-pill ${filter === id ? "active" : ""}" data-search-tab="${id}">${label}</button>`).join("")}
     </div>
@@ -418,6 +440,7 @@ async function renderSearchView(root, params = {}) {
   try {
     const res = await api.search(q, filter, 24);
     const tabsHtml = `
+      ${mobileSearchHeader}
       <div class="search-tabs">
         ${tabs.map(([id, label]) => `<button class="filter-pill ${filter === id ? "active" : ""}" data-search-tab="${id}">${label}</button>`).join("")}
       </div>
