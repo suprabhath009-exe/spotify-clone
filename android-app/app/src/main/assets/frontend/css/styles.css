@@ -2165,6 +2165,11 @@ a {
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-y: contain;
     scroll-behavior: smooth;
+    scrollbar-width: none;
+  }
+  .main-scroll::-webkit-scrollbar {
+    display: none;
+    width: 0;
   }
   .view-root {
     width: 100%;
@@ -2358,6 +2363,9 @@ a {
     gap: 2px;
   }
   /* Floating Mini Now-Playing Pill above Floating Tab Bar */
+  body:not(.has-track) .player-bar {
+    display: none;
+  }
   .player-bar {
     position: fixed;
     left: 14px;

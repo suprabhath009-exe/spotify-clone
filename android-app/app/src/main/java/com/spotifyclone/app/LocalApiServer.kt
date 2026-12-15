@@ -69,11 +69,15 @@ class LocalApiServer(
 
         return try {
             val stream: InputStream = context.assets.open(relPath)
-            newChunkedResponse(Response.Status.OK, mime, stream)
+            newChunkedResponse(Response.Status.OK, mime, stream).apply {
+                addHeader("Cache-Control", "no-store, no-cache, must-revalidate")
+            }
         } catch (_: Exception) {
             // SPA fallback
             val indexStream = context.assets.open("frontend/index.html")
-            newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", indexStream)
+            newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", indexStream).apply {
+                addHeader("Cache-Control", "no-store, no-cache, must-revalidate")
+            }
         }
     }
 

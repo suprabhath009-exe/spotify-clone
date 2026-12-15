@@ -220,6 +220,7 @@ function updateProfileUi() {
 
 function updatePlayerBar() {
   const t = state.currentTrack;
+  document.body.classList.toggle("has-track", !!t);
   const thumb = document.getElementById("player-thumb");
   const placeholder = document.getElementById("player-art-placeholder");
   const titleEl = document.getElementById("player-title");

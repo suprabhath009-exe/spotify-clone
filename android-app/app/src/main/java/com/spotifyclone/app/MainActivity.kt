@@ -76,11 +76,13 @@ class MainActivity : AppCompatActivity() {
             overScrollMode = android.view.View.OVER_SCROLL_NEVER
             isHorizontalScrollBarEnabled = false
             isVerticalScrollBarEnabled = false
+            clearCache(true)
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
-            settings.useWideViewPort = true
-            settings.loadWithOverviewMode = true
+            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            settings.useWideViewPort = false
+            settings.loadWithOverviewMode = false
             settings.setSupportZoom(false)
             settings.builtInZoomControls = false
             settings.displayZoomControls = false
@@ -95,7 +97,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
 
         val app = application as SpotifyApp
-        webView.loadUrl("http://127.0.0.1:${app.serverPort}/")
+        webView.loadUrl("http://127.0.0.1:${app.serverPort}/?v=102")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

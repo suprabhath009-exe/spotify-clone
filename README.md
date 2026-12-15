@@ -13,7 +13,7 @@ You do **not** need a PC or external server to use the APK—YouTube extraction,
 1. **Open the GitHub Releases page** on your Android phone:
    - Go to **`https://github.com/suprabhath009-exe/spotify-clone/releases`** (or tap **Releases** on the right/bottom of this repository page).
 2. **Download the APK**:
-   - Under the latest release (**`v1.0.1`**), open **Assets** and tap **`SpotifyClone-v1.0.1.apk`** to download it to your phone.
+   - Under the latest release (**`v1.0.2`**), open **Assets** and tap **`SpotifyClone-v1.0.2.apk`** to download it to your phone.
 3. **Allow APK Installation (first time only)**:
    - Open the downloaded `.apk` file from your browser's **Downloads** or your phone's **Files** app.
    - If Android asks *"For your security, your phone is not allowed to install unknown apps from this source"*, tap **Settings** → toggle on **Allow from this source**, then go back.
@@ -21,7 +21,7 @@ You do **not** need a PC or external server to use the APK—YouTube extraction,
    - Tap **Install**, then **Open** the **Spotify** app.
    - Grant the notification permission when prompted so lockscreen and background playback controls appear cleanly.
 
-> **Alternative:** You can also download the APK directly from the **`apk/`** folder in this repository (`apk/SpotifyClone-v1.0.1.apk` → **View raw** / **Download**).
+> **Alternative:** You can also download the APK directly from the **`apk/`** folder in this repository (`apk/SpotifyClone-v1.0.2.apk` → **View raw** / **Download**).
 
 ---
 
