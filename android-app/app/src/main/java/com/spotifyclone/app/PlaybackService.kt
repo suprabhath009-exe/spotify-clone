@@ -40,12 +40,17 @@ class PlaybackService : MediaSessionService() {
     private val isAdvancing = AtomicBoolean(false)
 
     private val nativeQueue = mutableListOf<JSONObject>()
-    private var nativeQueueIndex: Int = -1
-    private var currentTrackJson: JSONObject? = null
-    private var repeatMode: String = "off"
-    private var autoplayEnabled: Boolean = true
-    private var audioQuality: String = "high"
-    private var sleepOnTrackEnd: Boolean = false
+    @Volatile private var nativeQueueIndex: Int = -1
+    @Volatile private var currentTrackJson: JSONObject? = null
+    @Volatile private var repeatMode: String = "off"
+    @Volatile private var autoplayEnabled: Boolean = true
+    @Volatile private var audioQuality: String = "high"
+    @Volatile private var sleepOnTrackEnd: Boolean = false
+    @Volatile private var lastHasLoaded: Boolean = false
+    @Volatile private var lastIsPlaying: Boolean = false
+    @Volatile private var lastIsBuffering: Boolean = false
+    @Volatile private var lastPosMs: Long = 0L
+    @Volatile private var lastDurMs: Long = 0L
     private var retryCountForCurrent: Int = 0
 
     companion object {
@@ -350,7 +355,19 @@ class PlaybackService : MediaSessionService() {
         player.setMediaItem(mediaItem)
         player.prepare()
         player.play()
+        lastHasLoaded = true
         notifyUi()
+        persistPlaybackSnapshot(0.0)
+    }
+
+    private fun persistPlaybackSnapshot(posSecOverride: Double? = null) {
+        val tr = currentTrackJson ?: return
+        val posSec = posSecOverride ?: (lastPosMs / 1000.0)
+        val durSec = if (lastDurMs > 0) lastDurMs / 1000.0 else tr.optDouble("duration_sec", 0.0)
+        val app = application as SpotifyApp
+        bgExecutor.execute {
+            runCatching { app.db.savePlaybackState(tr, posSec, durSec, null) }
+        }
     }
 
     fun syncQueue(queueJson: String, currentIndex: Int, repeat: String, autoplay: Boolean, quality: String) {
@@ -379,14 +396,14 @@ class PlaybackService : MediaSessionService() {
 
     fun getPlaybackSnapshot(): JSONObject {
         val track = currentTrackJson
-        val hasLoaded = track != null && player.mediaItemCount > 0 && player.playbackState != Player.STATE_IDLE
+        val hasLoaded = lastHasLoaded && track != null
         return JSONObject().apply {
             put("hasLoaded", hasLoaded)
             put("videoId", track?.optString("video_id").orEmpty())
-            put("isPlaying", player.isPlaying)
-            put("isBuffering", player.playbackState == Player.STATE_BUFFERING)
-            put("posSec", currentPositionMs() / 1000.0)
-            put("durSec", durationMs() / 1000.0)
+            put("isPlaying", lastIsPlaying)
+            put("isBuffering", lastIsBuffering)
+            put("posSec", lastPosMs / 1000.0)
+            put("durSec", lastDurMs / 1000.0)
             if (track != null) put("track", track)
             put("queueIndex", nativeQueueIndex)
         }
@@ -395,19 +412,22 @@ class PlaybackService : MediaSessionService() {
     fun togglePlayPause() {
         if (player.isPlaying) {
             player.pause()
+            notifyUi()
+            persistPlaybackSnapshot()
         } else {
             if (player.playbackState == Player.STATE_ENDED) {
                 player.seekTo(0L)
             }
             player.play()
+            notifyUi()
         }
-        notifyUi()
     }
 
     fun pausePlayback() {
         if (player.isPlaying) {
             player.pause()
             notifyUi()
+            persistPlaybackSnapshot()
         }
     }
 
@@ -430,17 +450,32 @@ class PlaybackService : MediaSessionService() {
     fun isBuffering(): Boolean = player.playbackState == Player.STATE_BUFFERING
 
     private fun notifyUi() {
-        onStateChangedCallback?.invoke(
-            player.isPlaying,
-            player.playbackState == Player.STATE_BUFFERING,
-            currentPositionMs(),
-            durationMs()
-        )
+        val playing = player.isPlaying
+        val buffering = player.playbackState == Player.STATE_BUFFERING
+        val pos = currentPositionMs()
+        val dur = durationMs()
+        lastHasLoaded = currentTrackJson != null && player.mediaItemCount > 0 && player.playbackState != Player.STATE_IDLE
+        lastIsPlaying = playing
+        lastIsBuffering = buffering
+        lastPosMs = pos
+        lastDurMs = dur
+        onStateChangedCallback?.invoke(playing, buffering, pos, dur)
     }
 
     fun stopPlaybackAndService() {
         isAdvancing.set(false)
         mainHandler.removeCallbacksAndMessages(null)
+        runCatching {
+            val tr = currentTrackJson
+            if (tr != null) {
+                val posSec = currentPositionMs() / 1000.0
+                val durSec = durationMs() / 1000.0
+                (application as SpotifyApp).db.savePlaybackState(tr, posSec, durSec, null)
+            }
+        }
+        lastHasLoaded = false
+        lastIsPlaying = false
+        lastIsBuffering = false
         runCatching {
             player.playWhenReady = false
             player.pause()

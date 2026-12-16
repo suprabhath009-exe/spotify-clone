@@ -261,6 +261,15 @@ class LocalApiServer(
         }
 
         // History & Stats
+        if (uri == "/api/playback-state" && method == Method.POST) {
+            val body = readBodyJson(session)
+            val track = body.optJSONObject("track") ?: JSONObject()
+            val pos = body.optDouble("currentTime", 0.0)
+            val dur = body.optDouble("duration", 0.0)
+            val ctx = body.optJSONObject("contextMeta")
+            db.savePlaybackState(track, pos, dur, ctx)
+            return jsonResp(JSONObject().put("ok", true))
+        }
         if (uri == "/api/history" && method == Method.POST) {
             val body = readBodyJson(session)
             val track = body.optJSONObject("track") ?: JSONObject()

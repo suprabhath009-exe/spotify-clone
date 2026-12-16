@@ -40,6 +40,7 @@ export const state = {
     },
   },
   lastPlayed: null,
+  lastPlayback: null,
   playlists: [],
   likedTracks: [],
   likedIds: new Set(),
@@ -117,6 +118,7 @@ export function applyLibrarySnapshot(snap) {
   state.downloads = snap.downloads || [];
   state.downloadedIds = new Set(snap.downloaded_ids || []);
   state.lastPlayed = snap.last_played || null;
+  state.lastPlayback = snap.last_playback || null;
   emit("library");
 }
 

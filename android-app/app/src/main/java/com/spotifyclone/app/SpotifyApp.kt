@@ -31,8 +31,12 @@ class SpotifyApp : Application() {
         val dbProvider = StandaloneDatabaseProvider(this)
         mediaCache = SimpleCache(cacheDir, evictor, dbProvider)
 
-        localServer = LocalApiServer(this, db, ytEngine, 0)
-        localServer.start(5000, false)
+        val server = try {
+            LocalApiServer(this, db, ytEngine, 47831).also { it.start(5000, false) }
+        } catch (_: Throwable) {
+            LocalApiServer(this, db, ytEngine, 0).also { it.start(5000, false) }
+        }
+        localServer = server
         serverPort = localServer.listeningPort
     }
 

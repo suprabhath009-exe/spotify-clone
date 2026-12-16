@@ -10,7 +10,7 @@ import java.io.File
 import java.util.UUID
 
 class SpotifyDbHelper(context: Context) :
-    SQLiteOpenHelper(context, "spotify_clone.db", null, 1) {
+    SQLiteOpenHelper(context, "spotify_clone.db", null, 2) {
 
     val downloadsDir: File = File(context.filesDir, "downloads").apply { mkdirs() }
 
@@ -226,12 +226,72 @@ class SpotifyDbHelper(context: Context) :
         )
 
         db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS playback_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                track_json TEXT NOT NULL DEFAULT '{}',
+                position_sec REAL NOT NULL DEFAULT 0.0,
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                context_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL DEFAULT 0.0
+            )
+            """.trimIndent()
+        )
+
+        db.execSQL(
             "INSERT OR IGNORE INTO user_profile (id, display_name, avatar_color, plan_name, settings_json) VALUES (1, ?, ?, ?, ?)",
             arrayOf("Music Lover", "#1DB954", "Premium", DEFAULT_SETTINGS.toString())
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS playback_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                track_json TEXT NOT NULL DEFAULT '{}',
+                position_sec REAL NOT NULL DEFAULT 0.0,
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                context_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL DEFAULT 0.0
+            )
+            """.trimIndent()
+        )
+    }
+
+    fun savePlaybackState(track: JSONObject, positionSec: Double, durationSec: Double, contextMeta: JSONObject? = null) {
+        val vid = track.optString("video_id")
+        if (vid.isEmpty()) return
+        writableDatabase.insertWithOnConflict(
+            "playback_state",
+            null,
+            ContentValues().apply {
+                put("id", 1)
+                put("track_json", track.toString())
+                put("position_sec", positionSec.coerceAtLeast(0.0))
+                put("duration_sec", durationSec.coerceAtLeast(0.0))
+                put("context_json", (contextMeta ?: JSONObject()).toString())
+                put("updated_at", nowSec())
+            },
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    fun getPlaybackState(): JSONObject? {
+        readableDatabase.rawQuery("SELECT * FROM playback_state WHERE id = 1", null).use { c ->
+            if (!c.moveToFirst()) return null
+            val track = runCatching { JSONObject(c.getString(c.getColumnIndexOrThrow("track_json"))) }.getOrNull() ?: return null
+            if (track.optString("video_id").isEmpty()) return null
+            val ctx = runCatching { JSONObject(c.getString(c.getColumnIndexOrThrow("context_json"))) }.getOrDefault(JSONObject())
+            return JSONObject().apply {
+                put("track", track)
+                put("currentTime", c.getDouble(c.getColumnIndexOrThrow("position_sec")))
+                put("duration", c.getDouble(c.getColumnIndexOrThrow("duration_sec")))
+                put("contextMeta", ctx)
+                put("updatedAt", c.getDouble(c.getColumnIndexOrThrow("updated_at")))
+            }
+        }
+    }
 
     private fun nowSec(): Double = System.currentTimeMillis() / 1000.0
 
@@ -716,6 +776,7 @@ class SpotifyDbHelper(context: Context) :
         }
         val recentOne = getRecentHistory(1)
         val lastPlayed: Any = if (recentOne.length() > 0) recentOne.getJSONObject(0) else JSONObject.NULL
+        val lastPlayback: Any = getPlaybackState() ?: JSONObject.NULL
         return JSONObject().apply {
             put("profile", getProfile())
             put("playlists", listPlaylists())
@@ -727,6 +788,7 @@ class SpotifyDbHelper(context: Context) :
             put("downloads", dls)
             put("downloaded_ids", dlIds)
             put("last_played", lastPlayed)
+            put("last_playback", lastPlayback)
         }
     }
 

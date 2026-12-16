@@ -193,6 +193,15 @@ def init_db() -> None:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY (prev_video_id, next_video_id)
             );
+
+            CREATE TABLE IF NOT EXISTS playback_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                track_json TEXT NOT NULL DEFAULT '{}',
+                position_sec REAL NOT NULL DEFAULT 0.0,
+                duration_sec REAL NOT NULL DEFAULT 0.0,
+                context_json TEXT NOT NULL DEFAULT '{}',
+                updated_at REAL NOT NULL DEFAULT 0.0
+            );
             """
         )
 
@@ -674,6 +683,46 @@ def delete_download(video_id: str) -> bool:
         return cur.rowcount > 0
 
 
+def save_playback_state(track: Dict[str, Any], position_sec: float = 0.0, duration_sec: float = 0.0, context_meta: Optional[Dict[str, Any]] = None) -> None:
+    if not track or not track.get("video_id"):
+        return
+    with get_conn() as conn:
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO playback_state (id, track_json, position_sec, duration_sec, context_json, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?)
+            """,
+            (
+                json.dumps(track),
+                max(0.0, float(position_sec or 0.0)),
+                max(0.0, float(duration_sec or 0.0)),
+                json.dumps(context_meta or {}),
+                time.time(),
+            ),
+        )
+
+
+def get_playback_state() -> Optional[Dict[str, Any]]:
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM playback_state WHERE id = 1").fetchone()
+        if not row:
+            return None
+        try:
+            track = json.loads(row["track_json"] or "{}")
+            ctx = json.loads(row["context_json"] or "{}")
+        except Exception:
+            return None
+        if not track.get("video_id"):
+            return None
+        return {
+            "track": track,
+            "currentTime": row["position_sec"],
+            "duration": row["duration_sec"],
+            "contextMeta": ctx,
+            "updatedAt": row["updated_at"],
+        }
+
+
 def get_library_snapshot() -> Dict[str, Any]:
     liked = list_liked_tracks()
     downloads = list_downloads()
@@ -689,6 +738,7 @@ def get_library_snapshot() -> Dict[str, Any]:
         "downloads": downloads,
         "downloaded_ids": [d["video_id"] for d in downloads],
         "last_played": recent_one[0] if recent_one else None,
+        "last_playback": get_playback_state(),
     }
 
 

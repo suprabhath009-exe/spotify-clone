@@ -59,6 +59,11 @@ export const api = {
   toggleFollowArtist: (artist) => request("/api/artists/toggle", { method: "POST", body: JSON.stringify(artist) }),
   toggleSavePlaylist: (pl) => request("/api/saved-playlists/toggle", { method: "POST", body: JSON.stringify(pl) }),
 
+  savePlaybackState: (payload) =>
+    request("/api/playback-state", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   recordHistory: (track, contextType = "", contextId = "") =>
     request("/api/history", {
       method: "POST",

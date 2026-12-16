@@ -121,6 +121,13 @@ class ProfileUpdatePayload(BaseModel):
     settings: Optional[Dict[str, Any]] = None
 
 
+class PlaybackStatePayload(BaseModel):
+    track: TrackPayload
+    currentTime: float = 0.0
+    duration: float = 0.0
+    contextMeta: Optional[Dict[str, Any]] = None
+
+
 # -------------------- Discovery & YouTube Music API --------------------
 
 
@@ -475,6 +482,17 @@ async def api_toggle_artist(artist: ArtistTogglePayload):
 @app.post("/api/saved-playlists/toggle")
 async def api_toggle_saved_playlist(pl: SavedPlaylistPayload):
     return db.toggle_save_playlist(pl.model_dump())
+
+
+@app.post("/api/playback-state")
+async def api_save_playback_state(payload: PlaybackStatePayload):
+    db.save_playback_state(
+        payload.track.model_dump(),
+        payload.currentTime,
+        payload.duration,
+        payload.contextMeta,
+    )
+    return {"ok": True}
 
 
 @app.post("/api/history")

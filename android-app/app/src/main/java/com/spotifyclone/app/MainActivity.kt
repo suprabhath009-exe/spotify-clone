@@ -104,7 +104,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
 
         val app = application as SpotifyApp
-        webView.loadUrl("http://127.0.0.1:${app.serverPort}/?v=104")
+        webView.loadUrl("http://127.0.0.1:${app.serverPort}/?v=105")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

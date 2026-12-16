@@ -29,6 +29,7 @@ let suggestDebounce = null;
 let dragEntryId = null;
 let dragPlaylistId = null;
 let lastSavedSnapAt = 0;
+let lastDbSnapAt = 0;
 
 const LAST_PLAYBACK_KEY = "spotify_last_playback_v1";
 
@@ -37,13 +38,16 @@ function savePlaybackSnapshot(force = false) {
   const now = Date.now();
   if (!force && now - lastSavedSnapAt < 3500) return;
   lastSavedSnapAt = now;
+  const trackCopy = { ...state.currentTrack, thumbnail: upgradeThumb(state.currentTrack.thumbnail) };
+  const curTime = Number(state.currentTime || 0);
+  const dur = Number(state.duration || state.currentTrack.duration_sec || 0);
   try {
     const startSlice = Math.max(0, state.contextIndex);
     const sliceQueue = (state.contextQueue || []).slice(startSlice, startSlice + 25);
     const payload = {
-      track: { ...state.currentTrack, thumbnail: upgradeThumb(state.currentTrack.thumbnail) },
-      currentTime: Number(state.currentTime || 0),
-      duration: Number(state.duration || state.currentTrack.duration_sec || 0),
+      track: trackCopy,
+      currentTime: curTime,
+      duration: dur,
       contextMeta: state.contextMeta,
       contextQueue: sliceQueue,
       contextIndex: 0,
@@ -53,11 +57,22 @@ function savePlaybackSnapshot(force = false) {
     };
     localStorage.setItem(LAST_PLAYBACK_KEY, JSON.stringify(payload));
   } catch (_) {}
+
+  if (force || now - lastDbSnapAt >= 10000) {
+    lastDbSnapAt = now;
+    const dbPayload = {
+      track: trackCopy,
+      currentTime: curTime,
+      duration: dur,
+      contextMeta: state.contextMeta || {},
+    };
+    api.savePlaybackState(dbPayload).catch(() => {});
+  }
 }
 
 function restoreLastPlayback() {
+  // 1. Check if Android PlaybackService already has an active track loaded
   try {
-    // 1. If Android PlaybackService already has an active track loaded, sync live from it
     if (audioEngine.isAndroid && window.AndroidPlayer?.getPlaybackState) {
       const live = JSON.parse(window.AndroidPlayer.getPlaybackState() || "{}");
       if (live.hasLoaded && live.track && live.videoId) {
@@ -78,13 +93,28 @@ function restoreLastPlayback() {
         return;
       }
     }
+  } catch (_) {}
 
-    // 2. Restore from localStorage, or fallback to DB last_played
-    let snap = null;
-    const raw = localStorage.getItem(LAST_PLAYBACK_KEY);
-    if (raw) {
-      snap = JSON.parse(raw);
-    }
+  // 2. Restore from localStorage, or SQLite playback_state (state.lastPlayback), or play_history (state.lastPlayed)
+  try {
+    let localSnap = null;
+    try {
+      const raw = localStorage.getItem(LAST_PLAYBACK_KEY);
+      if (raw) localSnap = JSON.parse(raw);
+    } catch (_) {}
+
+    const dbSnap = state.lastPlayback;
+    const snap =
+      localSnap?.track && dbSnap?.track
+        ? Number(localSnap.updatedAt || 0) >= Number(dbSnap.updatedAt || 0) * 1000
+          ? localSnap
+          : dbSnap
+        : localSnap?.track
+        ? localSnap
+        : dbSnap?.track
+        ? dbSnap
+        : null;
+
     const track = snap?.track || state.lastPlayed;
     if (!track || !track.video_id) return;
 
@@ -98,7 +128,10 @@ function restoreLastPlayback() {
     state.isBuffering = false;
     state.duration = dur;
     state.currentTime = pos;
-    state.contextMeta = snap?.contextMeta || { type: "history", id: "", label: "Recently Played" };
+    state.contextMeta =
+      snap?.contextMeta && snap.contextMeta.label
+        ? snap.contextMeta
+        : { type: "history", id: "", label: "Recently Played" };
     state.contextQueue = Array.isArray(snap?.contextQueue) && snap.contextQueue.length ? snap.contextQueue : [restoredTrack];
     state.contextIndex = Number.isInteger(snap?.contextIndex) ? snap.contextIndex : 0;
     state.shuffle = !!snap?.shuffle;
