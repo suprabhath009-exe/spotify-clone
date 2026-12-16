@@ -1,5 +1,6 @@
 package com.spotifyclone.app
 
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -18,10 +19,91 @@ import org.schabi.newpipe.extractor.stream.StreamInfoItem
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URLEncoder
+import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class YouTubeEngine {
+
+    companion object {
+        const val TELUGU_CHART_PLAYLIST_ID = "PL4fGSI1pDJn5ALuqpEj_YZ8mEyw9WN8jd"
+        const val HINDI_CHART_PLAYLIST_ID = "PL4fGSI1pDJn5RgLW0Sb_zECecWdH_4zOX"
+
+        private val GOOGLE_WH_REGEX = Regex("=w\\d+-h\\d+")
+        private val GOOGLE_S_REGEX = Regex("=s\\d+(?=[-&?]|$)")
+        private val YTIMG_LOW_REGEX = Regex("/(default|mqdefault)\\.(jpg|webp)$")
+        private val TITLE_NOISE_REGEX = Regex("\\s*[(\\[](?:official|lyrical|full|video|audio|hd|4k|from|feat\\.?|ft\\.?).*?[)\\]]", RegexOption.IGNORE_CASE)
+
+        fun upgradeThumbUrl(url: String?): String {
+            if (url.isNullOrBlank()) return ""
+            var u = url.trim()
+            if (u.startsWith("//")) u = "https:$u"
+            if (u.contains("googleusercontent.com") || u.contains("ggpht.com")) {
+                u = GOOGLE_WH_REGEX.replace(u, "=w720-h720")
+                u = GOOGLE_S_REGEX.replace(u, "=s720")
+            } else if (u.contains("i.ytimg.com/vi/") || u.contains("img.youtube.com/vi/")) {
+                u = YTIMG_LOW_REGEX.replace(u, "/hqdefault.jpg")
+            }
+            return u
+        }
+
+        fun normalizeTitleKey(title: String): String {
+            val cleaned = TITLE_NOISE_REGEX.replace(title, "")
+                .lowercase()
+                .replace(Regex("[^a-z0-9\\u0c00-\\u0c7f\\u0900-\\u097f]+"), " ")
+                .trim()
+            return cleaned
+        }
+
+        private val TELUGU_HINTS = listOf(
+            "telugu", "tollywood", "devi sri prasad", "dsp", "thaman", "s. thaman", "ss thaman",
+            "anirudh", "sid sriram", "anurag kulkarni", "ram miriyala", "bheems ceciroleo",
+            "keeravani", "m.m. keeravani", "manisharma", "mani sharma", "harish jayaraj",
+            "mickey j meyer", "gopi sundar", "vivek sagar", "hesam abdul", "hesham abdul",
+            "mangli", "sunitha", "geetha madhuri", "sp balasubrahmanyam", "s.p. balasubrahmanyam",
+            "chitra", "ks chitra", "k. s. chithra", "karthik", "chinmayi", "armann malik",
+            "sai abhyankkar", "aditya music", "lahari music", "saregama telugu", "t-series telugu",
+            "sony music south", "mango music", "geetha arts", "mythri movie", "sitara entertainments",
+            "pushpa", "devara", "kalki", "rrr", "ala vaikunthapurramuloo", "guntur kaaram",
+            "saaho", "baahubali", "hi nanna", "tillu", "hanuman", "salar", "salaar",
+            "game changer", "og ", "daaku maharaaj", "sankranthiki", "thandel", "kubera",
+            "court", "dude", "ranabaali", "jaabilamma", "premalo", "nuvvunte", "maate", "butta bomma",
+            "srivalli", "oo antava", "naatu naatu", "samajavaragamana", "ramuloo", "inkem inkem",
+            "yeshanagula", "chuttamalle", "fear song", "kurchi madathapetti", "suvarna",
+            "kasarla shyam", "ramajogayya sastry", "chandrabose", "sirivennela", "ananta sriram",
+            "shreya ghoshal", "ramya behara", "roll rida", "prudhvi chandra", "lv revanth"
+        )
+
+        private val HINDI_HINTS = listOf(
+            "hindi", "bollywood", "arijit singh", "pritam", "a.r. rahman", "ar rahman",
+            "vishal-shekhar", "vishal mishra", "sachin-jigar", "tanishk bagchi", "mithoon",
+            "badshah", "yo yo honey singh", "jubin nautiyal", "atif aslam", "sonu nigam",
+            "shaan", "kk", "mohit chauhan", "neha kakkar", "sunidhi chauhan", "kumar sanu",
+            "udit narayan", "alka yagnik", "lata mangeshkar", "kishore kumar", "armaan malik",
+            "darshan raval", "b praak", "jaani", "diljit dosanjh", "karan aujla", "ap dhillon",
+            "anuv jain", "prateek kuhad", "t-series", "zee music", "yrf", "sony music india",
+            "saregama music", "tips official", "aashiqui", "brahmastra", "animal", "jawan",
+            "pathaan", "stree", "saiyara", "saiyaara", "dhurandhar", "ishq", "pyaar", "dil", "tum", "tera", "meri"
+        )
+
+        private fun detectLanguageScore(track: JSONObject): String {
+            val text = buildString {
+                append(track.optString("title")).append(' ')
+                append(track.optString("artist")).append(' ')
+                append(track.optString("album"))
+            }.lowercase()
+            if (text.any { it in '\u0C00'..'\u0C7F' }) return "telugu"
+            if (text.any { it in '\u0900'..'\u097F' }) return "hindi"
+            val tHits = TELUGU_HINTS.count { text.contains(it) }
+            val hHits = HINDI_HINTS.count { text.contains(it) }
+            return when {
+                tHits > 0 && tHits >= hHits -> "telugu"
+                hHits > 0 -> "hindi"
+                else -> "other"
+            }
+        }
+    }
 
     data class ResolvedStream(
         val videoId: String,
@@ -33,11 +115,13 @@ class YouTubeEngine {
     )
 
     val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
+        .connectionPool(ConnectionPool(16, 5, TimeUnit.MINUTES))
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
         .followRedirects(true)
         .build()
 
+    private val bgPool = Executors.newFixedThreadPool(4)
     private val streamCache = ConcurrentHashMap<String, ResolvedStream>()
     private val apiCache = ConcurrentHashMap<String, Pair<Long, String>>()
 
@@ -202,7 +286,7 @@ class YouTubeEngine {
                     bestUrl = u
                 }
             }
-            if (bestUrl.isNotEmpty()) return bestUrl
+            if (bestUrl.isNotEmpty()) return upgradeThumbUrl(bestUrl)
         }
         return if (fallbackVid.isNotEmpty()) "https://i.ytimg.com/vi/$fallbackVid/hqdefault.jpg" else ""
     }
@@ -432,7 +516,8 @@ class YouTubeEngine {
                                 put("album_id", "")
                                 put("duration", formatDuration(dur))
                                 put("duration_sec", dur.toInt().coerceAtLeast(0))
-                                put("thumbnail", item.thumbnails.maxByOrNull { it.width * it.height }?.url ?: "https://i.ytimg.com/vi/$vid/hqdefault.jpg")
+                                put("thumbnail", upgradeThumbUrl(item.thumbnails.maxByOrNull { it.width * it.height }?.url)
+                                    .ifEmpty { "https://i.ytimg.com/vi/$vid/hqdefault.jpg" })
                                 put("is_explicit", false)
                             })
                         }
@@ -443,7 +528,7 @@ class YouTubeEngine {
                                 put("artist_id", cid)
                                 put("name", item.name)
                                 put("subscribers", if (item.subscriberCount > 0) "${item.subscriberCount}" else "")
-                                put("thumbnail", item.thumbnails.maxByOrNull { it.width * it.height }?.url ?: "")
+                                put("thumbnail", upgradeThumbUrl(item.thumbnails.maxByOrNull { it.width * it.height }?.url))
                             })
                         }
                         is PlaylistInfoItem -> {
@@ -456,7 +541,7 @@ class YouTubeEngine {
                                     put("artist", item.uploaderName ?: "")
                                     put("artist_id", "")
                                     put("year", "")
-                                    put("thumbnail", item.thumbnails.maxByOrNull { it.width * it.height }?.url ?: "")
+                                    put("thumbnail", upgradeThumbUrl(item.thumbnails.maxByOrNull { it.width * it.height }?.url))
                                 })
                             } else {
                                 target.put(JSONObject().apply {
@@ -464,7 +549,7 @@ class YouTubeEngine {
                                     put("browse_id", pid)
                                     put("title", item.name)
                                     put("author", item.uploaderName ?: "YouTube Music")
-                                    put("thumbnail", item.thumbnails.maxByOrNull { it.width * it.height }?.url ?: "")
+                                    put("thumbnail", upgradeThumbUrl(item.thumbnails.maxByOrNull { it.width * it.height }?.url))
                                 })
                             }
                         }
@@ -481,10 +566,14 @@ class YouTubeEngine {
             "albums" -> runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS, albums, limit)
             "playlists" -> runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS, playlists, limit)
             else -> {
-                runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS, songs, 12)
-                runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS, artists, 6)
-                runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS, albums, 6)
-                runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS, playlists, 6)
+                val fSongs = bgPool.submit(Callable { runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_SONGS, songs, 12) })
+                val fArtists = bgPool.submit(Callable { runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_ARTISTS, artists, 6) })
+                val fAlbums = bgPool.submit(Callable { runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_ALBUMS, albums, 6) })
+                val fPls = bgPool.submit(Callable { runExtractor(YoutubeSearchQueryHandlerFactory.MUSIC_PLAYLISTS, playlists, 6) })
+                runCatching { fSongs.get() }
+                runCatching { fArtists.get() }
+                runCatching { fAlbums.get() }
+                runCatching { fPls.get() }
                 if (songs.length() == 0) {
                     runExtractor(YoutubeSearchQueryHandlerFactory.ALL, songs, 12)
                 }
@@ -513,42 +602,115 @@ class YouTubeEngine {
 
     // -------------------- Home, Charts, Moods, Artist, Album, Playlist --------------------
 
-    fun getCharts(country: String = "US"): JSONObject {
-        val cacheKey = "charts:$country"
+    private fun deduplicateTracks(list: List<JSONObject>): List<JSONObject> {
+        val seenIds = mutableSetOf<String>()
+        val seenTitles = mutableSetOf<String>()
+        val out = mutableListOf<JSONObject>()
+        for (tr in list) {
+            val vid = tr.optString("video_id")
+            if (vid.isEmpty() || !seenIds.add(vid)) continue
+            val tKey = normalizeTitleKey(tr.optString("title"))
+            if (tKey.isNotEmpty() && !seenTitles.add(tKey)) continue
+            out.add(tr)
+        }
+        return out
+    }
+
+    fun getRegionalLanguageTracks(languagePriority: String = "telugu_hindi"): List<JSONObject> {
+        val cacheKey = "regional:$languagePriority"
+        cacheGet(cacheKey, 1_200_000)?.let { cached ->
+            val arr = JSONArray(cached)
+            return List(arr.length()) { arr.getJSONObject(it) }
+        }
+
+        val fTeluguPl = bgPool.submit(Callable {
+            runCatching { getYtPlaylist(TELUGU_CHART_PLAYLIST_ID).optJSONArray("tracks") ?: JSONArray() }.getOrDefault(JSONArray())
+        })
+        val fTeluguSearch = bgPool.submit(Callable {
+            runCatching { search("Latest Telugu Hit Songs", "songs", 15).optJSONArray("songs") ?: JSONArray() }.getOrDefault(JSONArray())
+        })
+        val fHindiPl = bgPool.submit(Callable {
+            if (languagePriority == "telugu_only") JSONArray()
+            else runCatching { getYtPlaylist(HINDI_CHART_PLAYLIST_ID).optJSONArray("tracks") ?: JSONArray() }.getOrDefault(JSONArray())
+        })
+
+        val teluguRaw = mutableListOf<JSONObject>()
+        val tPlArr = fTeluguPl.get()
+        for (i in 0 until tPlArr.length()) teluguRaw.add(tPlArr.getJSONObject(i))
+        val tSearchArr = fTeluguSearch.get()
+        for (i in 0 until tSearchArr.length()) teluguRaw.add(tSearchArr.getJSONObject(i))
+        val teluguClean = deduplicateTracks(teluguRaw)
+
+        val hindiRaw = mutableListOf<JSONObject>()
+        val hPlArr = fHindiPl.get()
+        for (i in 0 until hPlArr.length()) hindiRaw.add(hPlArr.getJSONObject(i))
+        val hindiClean = deduplicateTracks(hindiRaw)
+
+        val combined = when (languagePriority) {
+            "telugu_only" -> teluguClean.take(25)
+            "hindi_telugu" -> deduplicateTracks(hindiClean.take(15) + teluguClean.take(10))
+            else -> deduplicateTracks(teluguClean.take(16) + hindiClean.take(8))
+        }
+        if (combined.isNotEmpty()) {
+            cacheSet(cacheKey, JSONArray(combined).toString())
+        }
+        return combined
+    }
+
+    fun getCharts(country: String = "IN", languagePriority: String = "telugu_hindi"): JSONObject {
+        val cacheKey = "charts:$country:$languagePriority"
         cacheGet(cacheKey, 900_000)?.let { return JSONObject(it) }
 
         val resp = innertubePost("browse", JSONObject().put("browseId", "FEmusic_charts"), country)
-        val tracks = JSONArray()
+        val rawTracks = JSONArray()
         val cards = JSONArray()
-        collectBrowseItems(resp, tracks, cards)
+        collectBrowseItems(resp, rawTracks, cards)
 
         val artists = JSONArray()
-        val playlists = JSONArray()
+        val rawPlaylists = mutableListOf<JSONObject>()
         for (i in 0 until cards.length()) {
             val c = cards.getJSONObject(i)
             when (c.optString("kind")) {
                 "artist" -> artists.put(c)
-                "playlist" -> playlists.put(c)
+                "playlist" -> rawPlaylists.add(c)
             }
         }
 
-        // If charts returned chart playlists instead of tracks, load tracks from top playlist
-        if (tracks.length() == 0 && playlists.length() > 0) {
+        // Prioritize Telugu then Hindi playlists in charts when in India or Telugu/Hindi mode
+        val sortedPlaylists = if (country == "IN" || languagePriority != "region") {
+            val teluguPls = rawPlaylists.filter { it.optString("title").contains("Telugu", true) || it.optString("browse_id") == TELUGU_CHART_PLAYLIST_ID }
+            val hindiPls = rawPlaylists.filter { it.optString("title").contains("Hindi", true) || it.optString("browse_id") == HINDI_CHART_PLAYLIST_ID }
+            val others = rawPlaylists.filter { it !in teluguPls && it !in hindiPls }
+            teluguPls + hindiPls + others
+        } else {
+            rawPlaylists
+        }
+        val playlists = JSONArray(sortedPlaylists)
+
+        val trackList = mutableListOf<JSONObject>()
+        if (languagePriority != "region" && (country == "IN" || languagePriority == "telugu_hindi" || languagePriority == "telugu_only" || languagePriority == "hindi_telugu")) {
+            trackList.addAll(getRegionalLanguageTracks(languagePriority))
+        }
+        if (trackList.isEmpty()) {
+            for (i in 0 until rawTracks.length()) trackList.add(rawTracks.getJSONObject(i))
+        }
+        if (trackList.isEmpty() && playlists.length() > 0) {
             val topPlId = playlists.getJSONObject(0).optString("browse_id")
             if (topPlId.isNotEmpty()) {
                 runCatching {
                     val pl = getYtPlaylist(topPlId)
                     val plTracks = pl.optJSONArray("tracks") ?: JSONArray()
                     for (i in 0 until minOf(plTracks.length(), 25)) {
-                        tracks.put(plTracks.getJSONObject(i))
+                        trackList.add(plTracks.getJSONObject(i))
                     }
                 }
             }
         }
 
+        val tracks = JSONArray(deduplicateTracks(trackList))
         val out = JSONObject().apply {
             put("country", country)
-            put("countries", JSONArray(listOf("US", "GB", "IN", "CA", "AU", "JP", "KR", "DE", "FR", "BR", "ZZ")))
+            put("countries", JSONArray(listOf("IN", "US", "GB", "CA", "AU", "JP", "KR", "DE", "FR", "BR", "ZZ")))
             put("tracks", tracks)
             put("artists", artists)
             put("playlists", playlists)
@@ -789,68 +951,174 @@ class YouTubeEngine {
         return list
     }
 
+    private fun tokenizeVibe(text: String): Set<String> {
+        val stop = setOf("the", "from", "song", "songs", "video", "audio", "official", "full", "lyrical", "with", "and", "feat")
+        return text.lowercase()
+            .split(Regex("[^a-z0-9]+"))
+            .filter { it.length >= 3 && !stop.contains(it) }
+            .toSet()
+    }
+
     fun getSmartNextTracks(videoId: String, db: SpotifyDbHelper, limit: Int = 25): JSONArray {
         val ctx = db.getLearningContext(videoId)
         val candidates = linkedMapOf<String, Pair<JSONObject, Double>>()
+        val veryRecentSet = ctx.recentIds.take(14).toSet()
+        val recentSet = ctx.recentIds.toSet()
 
-        val radio = getWatchRadio(videoId, 30)
-        radio.forEachIndexed { idx, track ->
+        // 1. Parallel Candidate Generation: current track radio + top listening-history seed radios + regional Telugu/Hindi discovery
+        val fMainRadio = bgPool.submit(Callable { getWatchRadio(videoId, 28) })
+        val seedFutures = ctx.topAffinitySeeds.take(2).map { seed ->
+            bgPool.submit(Callable { getWatchRadio(seed, 12) })
+        }
+        val fRegional = bgPool.submit(Callable {
+            runCatching { getRegionalLanguageTracks(ctx.languagePriority) }.getOrDefault(emptyList())
+        })
+
+        val mainRadio = runCatching { fMainRadio.get() }.getOrDefault(emptyList())
+        mainRadio.forEachIndexed { idx, track ->
             val vid = track.optString("video_id")
             if (vid.isNotEmpty() && vid != videoId) {
-                val baseRel = maxOf(1.0, 12.0 - idx * 0.35)
+                val baseRel = maxOf(1.5, 13.0 - idx * 0.35)
                 candidates[vid] = track to baseRel
             }
         }
 
-        // Inject positive-affinity learned tracks
+        // Taste-profile radio seeded from user's listening history & liked tracks
+        seedFutures.forEachIndexed { sIdx, fut ->
+            val seedList = runCatching { fut.get() }.getOrDefault(emptyList())
+            val seedWeight = if (sIdx == 0) 8.0 else 6.5
+            seedList.forEachIndexed { idx, track ->
+                val vid = track.optString("video_id")
+                if (vid.isNotEmpty() && vid != videoId) {
+                    val rel = maxOf(1.0, seedWeight - idx * 0.35)
+                    val existing = candidates[vid]
+                    if (existing == null) {
+                        candidates[vid] = track to rel
+                    } else {
+                        // Track appears in BOTH current radio AND user's history taste neighborhood -> strong match!
+                        candidates[vid] = existing.first to (existing.second + rel * 0.45)
+                    }
+                }
+            }
+        }
+
+        // Inject positive-affinity learned / liked tracks for occasional comfort rediscovery
         ctx.trackScores.forEach { (vid, sig) ->
-            if (vid != videoId && sig.optDouble("affinity_score", 0.0) > 0.5 && !candidates.containsKey(vid)) {
+            val aff = sig.optDouble("affinity_score", 0.0)
+            if (vid != videoId && (aff > 1.0 || ctx.likedIds.contains(vid)) && !candidates.containsKey(vid) && !veryRecentSet.contains(vid)) {
                 if (sig.optString("title").isNotEmpty()) {
-                    candidates[vid] = sig to 3.0
+                    candidates[vid] = sig to 3.5
                 }
             }
         }
 
-        // Blend in fresh discovery tracks from current trending charts so next songs stay new
-        runCatching {
-            val charts = getCharts("US")
-            val chartTracks = charts.optJSONArray("tracks") ?: JSONArray()
-            for (i in 0 until minOf(6, chartTracks.length())) {
-                val tr = chartTracks.getJSONObject(i)
-                val vid = tr.optString("video_id")
-                if (vid.isNotEmpty() && vid != videoId && !candidates.containsKey(vid) && !ctx.recentIds.contains(vid)) {
-                    candidates[vid] = tr to 4.2
+        // Regional Telugu-first + Hindi-next discovery tracks
+        val regional = runCatching { fRegional.get() }.getOrDefault(emptyList())
+        regional.take(14).forEachIndexed { idx, tr ->
+            val vid = tr.optString("video_id")
+            if (vid.isNotEmpty() && vid != videoId && !veryRecentSet.contains(vid)) {
+                val existing = candidates[vid]
+                if (existing == null) {
+                    candidates[vid] = tr to maxOf(1.5, 5.2 - idx * 0.2)
+                } else {
+                    candidates[vid] = existing.first to (existing.second + 1.2)
                 }
             }
         }
 
+        // Compute user's dynamic language taste from recent history
+        var recentTeluguCount = 0
+        var recentHindiCount = 0
+        val recentVibeTokens = mutableSetOf<String>()
+        ctx.recentTracksMeta.forEach { meta ->
+            when (detectLanguageScore(meta)) {
+                "telugu" -> recentTeluguCount++
+                "hindi" -> recentHindiCount++
+            }
+            recentVibeTokens.addAll(tokenizeVibe(meta.optString("title") + " " + meta.optString("artist")))
+        }
+        val mainSeedLang = mainRadio.firstOrNull()?.let { detectLanguageScore(it) } ?: "other"
+
+        // 2. Spotify-style Multi-Factor Scoring
         val scored = candidates.map { (vid, pair) ->
             val (track, baseScore) = pair
-            val primaryArtist = track.optString("artist").split(",").firstOrNull()?.trim()?.lowercase().orEmpty()
-            val artistAff = (ctx.artistScores[primaryArtist] ?: 0.0) * 0.65
+            val artists = track.optString("artist")
+                .split(",", "&", "feat.", "ft.")
+                .map { it.trim().lowercase() }
+                .filter { it.isNotEmpty() }
+
+            var artistAff = 0.0
+            var followedBonus = 0.0
+            artists.forEachIndexed { idx, art ->
+                val w = if (idx == 0) 0.75 else 0.45
+                artistAff += (ctx.artistScores[art] ?: 0.0) * w
+                if (ctx.followedArtists.contains(art)) followedBonus = 4.0
+            }
+
             val tSig = ctx.trackScores[vid]
             val trackAff = (tSig?.optDouble("affinity_score", 0.0) ?: 0.0) * 0.75
-            val skipPen = (tSig?.optInt("skips", 0) ?: 0) * 3.0
-            val transBoost = (ctx.transitions[vid] ?: 0.0) * 1.4
-            val recentPen = if (ctx.recentIds.contains(vid)) 18.0 else 0.0
-            val novelty = if (tSig == null) 1.5 else 0.0
-            val score = baseScore + artistAff + trackAff + transBoost + novelty - skipPen - recentPen
+            val comp = tSig?.optInt("completions", 0) ?: 0
+            val skips = tSig?.optInt("skips", 0) ?: 0
+            val completionRateBonus = if (comp + skips > 0) ((comp.toDouble() / (comp + skips)) - 0.5) * 4.0 else 0.0
+            val skipPen = skips * 4.5
+            val likeBonus = if (ctx.likedIds.contains(vid)) 3.5 else 0.0
+            val histBoost = minOf(5.0, (ctx.historyTrackBoosts[vid] ?: 0.0) * 1.4)
+            val transBoost = (ctx.transitions[vid] ?: 0.0) * 1.8
+
+            val lang = detectLanguageScore(track)
+            val langBoost = when (ctx.languagePriority) {
+                "telugu_only" -> if (lang == "telugu") 6.0 else -3.0
+                "hindi_telugu" -> when (lang) {
+                    "hindi" -> 4.2 + minOf(2.0, recentHindiCount * 0.35)
+                    "telugu" -> 2.4 + minOf(1.5, recentTeluguCount * 0.25)
+                    else -> 0.0
+                }
+                "region" -> 0.0
+                else -> when (lang) { // "telugu_hindi" default: Telugu top priority, Hindi next
+                    "telugu" -> 4.8 + minOf(2.5, recentTeluguCount * 0.35)
+                    "hindi" -> 2.2 + minOf(1.8, recentHindiCount * 0.25)
+                    else -> if (mainSeedLang == "other") 1.5 else -0.5
+                }
+            }
+
+            val candTokens = tokenizeVibe(track.optString("title") + " " + track.optString("artist"))
+            val overlap = candTokens.intersect(recentVibeTokens).size
+            val vibeBoost = minOf(3.0, overlap * 0.8)
+
+            val recentPen = when {
+                veryRecentSet.contains(vid) -> 28.0
+                recentSet.contains(vid) -> 9.0
+                else -> 0.0
+            }
+            val novelty = if (tSig == null && !recentSet.contains(vid)) 1.8 else 0.0
+
+            val score = baseScore + artistAff + followedBonus + trackAff + completionRateBonus +
+                likeBonus + histBoost + transBoost + langBoost + vibeBoost + novelty - skipPen - recentPen
             score to track
         }.sortedByDescending { it.first }
 
-        // Diversity pass: prevent 3+ consecutive songs by same artist
+        // 3. Deduplication + Spotify-style Artist Diversity Pass (no back-to-back same artist, cap per artist)
         val ordered = mutableListOf<JSONObject>()
         val deferred = mutableListOf<JSONObject>()
-        val lastArtists = mutableListOf<String>()
+        val seenTitles = mutableSetOf<String>()
+        val artistCounts = mutableMapOf<String, Int>()
+        var lastArtist = ""
 
         for ((_, tr) in scored) {
+            val tKey = normalizeTitleKey(tr.optString("title"))
+            if (tKey.isNotEmpty() && !seenTitles.add(tKey)) continue
+
             val art = tr.optString("artist").split(",").firstOrNull()?.trim()?.lowercase().orEmpty()
-            if (lastArtists.size >= 2 && lastArtists[lastArtists.size - 1] == art && lastArtists[lastArtists.size - 2] == art) {
+            val cnt = artistCounts[art] ?: 0
+            if (art.isNotEmpty() && (art == lastArtist || cnt >= 3)) {
                 deferred.add(tr)
                 continue
             }
             ordered.add(tr)
-            lastArtists.add(art)
+            if (art.isNotEmpty()) {
+                lastArtist = art
+                artistCounts[art] = cnt + 1
+            }
             if (ordered.size >= limit) break
         }
         for (tr in deferred) {
@@ -860,25 +1128,77 @@ class YouTubeEngine {
         return JSONArray(ordered)
     }
 
-    fun getHome(country: String = "US", db: SpotifyDbHelper): JSONObject {
-        val charts = getCharts(country)
-        val moods = getMoods()
+    fun getHome(country: String = "IN", db: SpotifyDbHelper): JSONObject {
+        val profile = db.getProfile()
+        val settings = profile.optJSONObject("settings") ?: SpotifyDbHelper.DEFAULT_SETTINGS
+        val langPriority = settings.optString("language_priority", "telugu_hindi")
+
+        val fCharts = bgPool.submit(Callable { getCharts(country, langPriority) })
+        val fMoods = bgPool.submit(Callable { getMoods() })
+        val fRegional = bgPool.submit(Callable {
+            if (langPriority != "region" || country == "IN") getRegionalLanguageTracks(langPriority)
+            else emptyList()
+        })
+        val fTeluguPlaylists = bgPool.submit(Callable {
+            if (langPriority != "region" || country == "IN") {
+                runCatching { search("Telugu Hit Songs Playlist", "playlists", 6).optJSONArray("playlists") ?: JSONArray() }
+                    .getOrDefault(JSONArray())
+            } else JSONArray()
+        })
+        val fHindiPlaylists = bgPool.submit(Callable {
+            if (langPriority != "region" && langPriority != "telugu_only") {
+                runCatching { search("Hindi Hit Songs Playlist", "playlists", 4).optJSONArray("playlists") ?: JSONArray() }
+                    .getOrDefault(JSONArray())
+            } else JSONArray()
+        })
+
         val recent = db.getRecentHistory(12)
+        val charts = runCatching { fCharts.get() }.getOrDefault(JSONObject())
+        val moods = runCatching { fMoods.get() }.getOrDefault(JSONObject())
+        val regional = runCatching { fRegional.get() }.getOrDefault(emptyList())
 
-        val tracks = charts.optJSONArray("tracks") ?: JSONArray()
-        val quickPicks = JSONArray().apply {
-            for (i in 0 until minOf(6, tracks.length())) put(tracks.getJSONObject(i))
+        val chartTracks = charts.optJSONArray("tracks") ?: JSONArray()
+        val trendingList = mutableListOf<JSONObject>()
+        trendingList.addAll(regional)
+        for (i in 0 until chartTracks.length()) trendingList.add(chartTracks.getJSONObject(i))
+        val tracks = JSONArray(deduplicateTracks(trendingList))
+
+        // Quick Picks: blend user's top affinity/recent vibe + top Telugu hits + Hindi hit
+        val quickList = mutableListOf<JSONObject>()
+        for (i in 0 until minOf(6, tracks.length())) quickList.add(tracks.getJSONObject(i))
+        val quickPicks = JSONArray(quickList)
+
+        // Featured Playlists: Telugu hit playlists first, Hindi next, then Mood playlists
+        val featuredList = mutableListOf<JSONObject>()
+        val seenPlIds = mutableSetOf<String>()
+        fun addPl(pl: JSONObject) {
+            val bid = pl.optString("browse_id")
+            if (bid.isNotEmpty() && seenPlIds.add(bid)) featuredList.add(pl)
         }
+        val chartPls = charts.optJSONArray("playlists") ?: JSONArray()
+        for (i in 0 until chartPls.length()) {
+            val p = chartPls.getJSONObject(i)
+            if (p.optString("title").contains("Telugu", true)) addPl(p)
+        }
+        val telPls = runCatching { fTeluguPlaylists.get() }.getOrDefault(JSONArray())
+        for (i in 0 until minOf(5, telPls.length())) addPl(telPls.getJSONObject(i))
 
-        val featured = JSONArray()
+        for (i in 0 until chartPls.length()) {
+            val p = chartPls.getJSONObject(i)
+            if (p.optString("title").contains("Hindi", true)) addPl(p)
+        }
+        val hinPls = runCatching { fHindiPlaylists.get() }.getOrDefault(JSONArray())
+        for (i in 0 until minOf(3, hinPls.length())) addPl(hinPls.getJSONObject(i))
+
         val moodList = moods.optJSONArray("Moods & moments") ?: JSONArray()
         for (i in 0 until minOf(2, moodList.length())) {
             val params = moodList.getJSONObject(i).optString("params")
             runCatching {
                 val pls = getMoodPlaylists(params)
-                for (j in 0 until minOf(4, pls.length())) featured.put(pls.getJSONObject(j))
+                for (j in 0 until minOf(3, pls.length())) addPl(pls.getJSONObject(j))
             }
         }
+        val featured = JSONArray(featuredList.take(16))
 
         val seedVid = if (recent.length() > 0) {
             recent.getJSONObject(0).optString("video_id")
@@ -886,20 +1206,27 @@ class YouTubeEngine {
             tracks.getJSONObject(0).optString("video_id")
         } else ""
 
-        val madeForYou = if (seedVid.isNotEmpty()) getSmartNextTracks(seedVid, db, 12) else JSONArray()
+        val madeForYouFuture = bgPool.submit(Callable {
+            if (seedVid.isNotEmpty()) getSmartNextTracks(seedVid, db, 12) else JSONArray()
+        })
 
-        // Fresh new song suggestions based on current trending songs (excluding already-trending & recent)
+        // Fresh new song suggestions based on current Telugu/Hindi trending songs (in parallel)
         val excludeIds = mutableSetOf<String>()
         for (i in 0 until tracks.length()) excludeIds.add(tracks.getJSONObject(i).optString("video_id"))
         for (i in 0 until recent.length()) excludeIds.add(recent.getJSONObject(i).optString("video_id"))
+
+        val radioSeeds = (0 until minOf(3, tracks.length())).mapNotNull { i ->
+            tracks.getJSONObject(i).optString("video_id").takeIf { it.isNotEmpty() }
+        }
+        val radioFutures = radioSeeds.map { seed -> bgPool.submit(Callable { getWatchRadio(seed, 10) }) }
         val trendingSuggestions = JSONArray()
-        for (i in 0 until minOf(3, tracks.length())) {
-            val seed = tracks.getJSONObject(i).optString("video_id")
-            if (seed.isEmpty()) continue
-            val related = getWatchRadio(seed, 10)
+        val seenSuggTitles = mutableSetOf<String>()
+        for (fut in radioFutures) {
+            val related = runCatching { fut.get() }.getOrDefault(emptyList())
             for (cand in related) {
                 val cvid = cand.optString("video_id")
-                if (cvid.isNotEmpty() && !excludeIds.contains(cvid)) {
+                val tKey = normalizeTitleKey(cand.optString("title"))
+                if (cvid.isNotEmpty() && !excludeIds.contains(cvid) && (tKey.isEmpty() || seenSuggTitles.add(tKey))) {
                     excludeIds.add(cvid)
                     trendingSuggestions.put(cand)
                 }
@@ -908,12 +1235,14 @@ class YouTubeEngine {
             if (trendingSuggestions.length() >= 12) break
         }
 
+        val madeForYou = runCatching { madeForYouFuture.get() }.getOrDefault(JSONArray())
+
         return JSONObject().apply {
             put("quick_picks", quickPicks)
             put("trending_tracks", tracks)
             put("trending_suggestions", trendingSuggestions)
             put("top_artists", charts.optJSONArray("artists") ?: JSONArray())
-            put("chart_playlists", charts.optJSONArray("playlists") ?: JSONArray())
+            put("chart_playlists", chartPls)
             put("featured_playlists", featured)
             put("made_for_you", madeForYou)
             put("moods", moods)

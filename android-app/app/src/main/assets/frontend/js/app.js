@@ -21,12 +21,105 @@ import {
   renderTrackTable,
   setAmbientColorFromImage,
   showToast,
+  upgradeThumb,
 } from "./views.js";
 
 let searchDebounce = null;
 let suggestDebounce = null;
 let dragEntryId = null;
 let dragPlaylistId = null;
+let lastSavedSnapAt = 0;
+
+const LAST_PLAYBACK_KEY = "spotify_last_playback_v1";
+
+function savePlaybackSnapshot(force = false) {
+  if (!state.currentTrack) return;
+  const now = Date.now();
+  if (!force && now - lastSavedSnapAt < 3500) return;
+  lastSavedSnapAt = now;
+  try {
+    const startSlice = Math.max(0, state.contextIndex);
+    const sliceQueue = (state.contextQueue || []).slice(startSlice, startSlice + 25);
+    const payload = {
+      track: { ...state.currentTrack, thumbnail: upgradeThumb(state.currentTrack.thumbnail) },
+      currentTime: Number(state.currentTime || 0),
+      duration: Number(state.duration || state.currentTrack.duration_sec || 0),
+      contextMeta: state.contextMeta,
+      contextQueue: sliceQueue,
+      contextIndex: 0,
+      shuffle: state.shuffle,
+      repeatMode: state.repeatMode,
+      updatedAt: now,
+    };
+    localStorage.setItem(LAST_PLAYBACK_KEY, JSON.stringify(payload));
+  } catch (_) {}
+}
+
+function restoreLastPlayback() {
+  try {
+    // 1. If Android PlaybackService already has an active track loaded, sync live from it
+    if (audioEngine.isAndroid && window.AndroidPlayer?.getPlaybackState) {
+      const live = JSON.parse(window.AndroidPlayer.getPlaybackState() || "{}");
+      if (live.hasLoaded && live.track && live.videoId) {
+        const tr = { ...live.track, thumbnail: upgradeThumb(live.track.thumbnail) };
+        state.currentTrack = tr;
+        state.isPlaying = !!live.isPlaying;
+        state.isBuffering = !!live.isBuffering;
+        state.currentTime = Number(live.posSec || 0);
+        state.duration = Number(live.durSec || tr.duration_sec || 0);
+        audioEngine.loadedVideoId = live.videoId;
+        audioEngine.pendingResumeTime = 0;
+        setAmbientColorFromImage(tr.thumbnail);
+        emit("track");
+        emit("playback");
+        emit("time");
+        renderRightPanel();
+        updateTrackRowsPlayingState();
+        return;
+      }
+    }
+
+    // 2. Restore from localStorage, or fallback to DB last_played
+    let snap = null;
+    const raw = localStorage.getItem(LAST_PLAYBACK_KEY);
+    if (raw) {
+      snap = JSON.parse(raw);
+    }
+    const track = snap?.track || state.lastPlayed;
+    if (!track || !track.video_id) return;
+
+    const restoredTrack = { ...track, thumbnail: upgradeThumb(track.thumbnail) };
+    const dur = Number(snap?.duration || restoredTrack.duration_sec || 0);
+    let pos = Number(snap?.currentTime || 0);
+    if (dur > 0 && pos >= dur - 5) pos = 0;
+
+    state.currentTrack = restoredTrack;
+    state.isPlaying = false;
+    state.isBuffering = false;
+    state.duration = dur;
+    state.currentTime = pos;
+    state.contextMeta = snap?.contextMeta || { type: "history", id: "", label: "Recently Played" };
+    state.contextQueue = Array.isArray(snap?.contextQueue) && snap.contextQueue.length ? snap.contextQueue : [restoredTrack];
+    state.contextIndex = Number.isInteger(snap?.contextIndex) ? snap.contextIndex : 0;
+    state.shuffle = !!snap?.shuffle;
+    state.repeatMode = snap?.repeatMode || "off";
+
+    audioEngine.loadedVideoId = null;
+    audioEngine.pendingResumeTime = pos;
+    audioEngine.syncAndroidQueue();
+
+    setAmbientColorFromImage(restoredTrack.thumbnail);
+    emit("track");
+    emit("playback");
+    emit("time");
+    renderRightPanel();
+    updateTrackRowsPlayingState();
+
+    // Prefetch restored track in background so tapping Play starts instantly
+    const quality = state.profile.settings?.audio_quality || "high";
+    api.prefetchTrack(restoredTrack.video_id, quality).catch(() => {});
+  } catch (_) {}
+}
 
 // -------------------- Playback Queue Controller --------------------
 
@@ -63,27 +156,41 @@ async function playTracks(tracks, startIndex = 0, contextMeta = { type: "list", 
 async function prefetchUpcoming(currentTrack) {
   try {
     const quality = state.profile.settings?.audio_quality || "high";
-    let nextTrack = state.userQueue[0] || state.contextQueue[state.contextIndex + 1];
-    if (!nextTrack && currentTrack?.video_id && state.profile.settings?.autoplay !== false) {
-      const radio = await api.getRadio(currentTrack.video_id, 15);
+    const remainingCtx = state.contextQueue.slice(state.contextIndex + 1);
+    const totalUpcoming = state.userQueue.length + remainingCtx.length;
+
+    if (totalUpcoming < 2 && currentTrack?.video_id && state.profile.settings?.autoplay !== false) {
+      const radio = await api.getRadio(currentTrack.video_id, 18);
       const seen = new Set(state.contextQueue.map((t) => t.video_id));
       const fresh = (radio.tracks || []).filter((t) => !seen.has(t.video_id));
       if (fresh.length) {
         state.contextQueue.push(...fresh);
-        nextTrack = fresh[0];
         renderRightPanel();
       }
     }
-    if (nextTrack?.video_id) {
-      await api.prefetchTrack(nextTrack.video_id, quality);
+
+    audioEngine.syncAndroidQueue();
+
+    const upcoming = [...state.userQueue, ...state.contextQueue.slice(state.contextIndex + 1)];
+    for (const nextTr of upcoming.slice(0, 2)) {
+      if (nextTr?.video_id) {
+        api.prefetchTrack(nextTr.video_id, quality).catch(() => {});
+      }
     }
   } catch (_) {}
 }
 
-async function startTrack(track, useCrossfade = false) {
+async function startTrack(track, useCrossfade = false, { skipImplicitFeedback = false } = {}) {
   if (!track) return;
   const prevTrack = state.currentTrack;
   if (prevTrack && prevTrack.video_id !== track.video_id) {
+    if (!skipImplicitFeedback && audioEngine.loadedVideoId === prevTrack.video_id && state.currentTime > 1) {
+      const playedRatio = state.duration > 0 ? state.currentTime / state.duration : 0;
+      const sig = playedRatio >= 0.75 ? "complete" : state.currentTime < 25 ? "skip" : "play";
+      if (sig === "complete" || sig === "skip") {
+        api.learnSignal(prevTrack, sig, "").catch(() => {});
+      }
+    }
     state.playHistoryStack.push(prevTrack);
     if (state.playHistoryStack.length > 50) state.playHistoryStack.shift();
   }
@@ -94,6 +201,7 @@ async function startTrack(track, useCrossfade = false) {
     contextId: state.contextMeta.id,
   });
   api.learnSignal(track, "play", prevTrack?.video_id || "").catch(() => {});
+  savePlaybackSnapshot(true);
   renderRightPanel();
   updateTrackRowsPlayingState();
   prefetchUpcoming(track);
@@ -110,19 +218,19 @@ async function playNext(useCrossfade = false, isAutoEnd = false) {
   if (state.userQueue.length > 0) {
     const nextTrack = state.userQueue.shift();
     emit("queue");
-    await startTrack(nextTrack, useCrossfade);
+    await startTrack(nextTrack, useCrossfade, { skipImplicitFeedback: true });
     return;
   }
 
   if (state.contextIndex + 1 < state.contextQueue.length) {
     state.contextIndex += 1;
-    await startTrack(state.contextQueue[state.contextIndex], useCrossfade);
+    await startTrack(state.contextQueue[state.contextIndex], useCrossfade, { skipImplicitFeedback: true });
     return;
   }
 
   if (state.repeatMode === "all" && state.contextQueue.length > 0) {
     state.contextIndex = 0;
-    await startTrack(state.contextQueue[0], useCrossfade);
+    await startTrack(state.contextQueue[0], useCrossfade, { skipImplicitFeedback: true });
     return;
   }
 
@@ -131,12 +239,16 @@ async function playNext(useCrossfade = false, isAutoEnd = false) {
     try {
       const radio = await api.getRadio(state.currentTrack.video_id, 20);
       const seen = new Set(state.contextQueue.map((t) => t.video_id));
-      const fresh = (radio.tracks || []).filter((t) => !seen.has(t.video_id));
+      let fresh = (radio.tracks || []).filter((t) => !seen.has(t.video_id));
+      if (!fresh.length) {
+        const home = await api.getHome(state.profile.settings?.country || "IN").catch(() => null);
+        fresh = (home?.trending_tracks || []).filter((t) => !seen.has(t.video_id));
+      }
       if (fresh.length) {
         state.contextQueue.push(...fresh);
         state.contextIndex += 1;
         state.contextMeta = { type: "radio", id: state.currentTrack.video_id, label: "Smart Radio" };
-        await startTrack(state.contextQueue[state.contextIndex], useCrossfade);
+        await startTrack(state.contextQueue[state.contextIndex], useCrossfade, { skipImplicitFeedback: true });
         return;
       }
     } catch (_) {}
@@ -179,17 +291,22 @@ function toggleShuffle() {
     }
   }
   emit("playback");
+  audioEngine.syncAndroidQueue();
+  savePlaybackSnapshot(true);
   renderRightPanel();
 }
 
 function cycleRepeat() {
   const order = ["off", "all", "one"];
   state.repeatMode = order[(order.indexOf(state.repeatMode) + 1) % order.length];
+  audioEngine.syncAndroidModes();
+  savePlaybackSnapshot(true);
   emit("playback");
 }
 
 function addToQueue(track) {
   state.userQueue.push(track);
+  audioEngine.syncAndroidQueue();
   showToast(`Added "${track.title}" to queue`);
   renderRightPanel();
 }
@@ -229,9 +346,10 @@ function updatePlayerBar() {
   const offlineBadge = document.getElementById("player-offline-badge");
 
   if (t) {
-    thumb.src = t.thumbnail || "";
-    thumb.classList.toggle("hidden", !t.thumbnail);
-    placeholder.classList.toggle("hidden", !!t.thumbnail);
+    const hdThumb = upgradeThumb(t.thumbnail || "");
+    thumb.src = hdThumb;
+    thumb.classList.toggle("hidden", !hdThumb);
+    placeholder.classList.toggle("hidden", !!hdThumb);
     titleEl.textContent = t.title;
     artistEl.innerHTML = t.artist_id
       ? `<a href="#" data-open-artist="${esc(t.artist_id)}">${esc(t.artist)}</a>`
@@ -245,13 +363,13 @@ function updatePlayerBar() {
     document.title = state.isPlaying ? `${t.title} • ${t.artist}` : "Spotify — Web Player";
 
     // Fullscreen & Mini player sync
-    document.getElementById("fs-art").src = t.thumbnail || "";
-    document.getElementById("fs-bg").style.backgroundImage = t.thumbnail ? `url('${t.thumbnail}')` : "none";
+    document.getElementById("fs-art").src = hdThumb;
+    document.getElementById("fs-bg").style.backgroundImage = hdThumb ? `url('${hdThumb}')` : "none";
     document.getElementById("fs-title").textContent = t.title;
     document.getElementById("fs-artist").textContent = t.artist;
     document.getElementById("fs-context-label").textContent = `PLAYING FROM ${(state.contextMeta.label || "YOUTUBE MUSIC").toUpperCase()}`;
 
-    document.getElementById("mini-art").src = t.thumbnail || "";
+    document.getElementById("mini-art").src = hdThumb;
     document.getElementById("mini-title").textContent = t.title;
     document.getElementById("mini-artist").textContent = t.artist;
   }
@@ -533,10 +651,19 @@ function openProfileModal() {
         <input type="color" id="prof-color" value="${esc(state.profile.avatar_color || "#1DB954")}" style="height:40px;width:80px;background:none;border:none;" />
       </div>
       <div class="form-field">
+        <label>Music Language Priority</label>
+        <select id="prof-lang-priority">
+          <option value="telugu_hindi" ${(s.language_priority || "telugu_hindi") === "telugu_hindi" ? "selected" : ""}>Telugu First, Hindi Next (Recommended)</option>
+          <option value="hindi_telugu" ${s.language_priority === "hindi_telugu" ? "selected" : ""}>Hindi First, Telugu Next</option>
+          <option value="telugu_only" ${s.language_priority === "telugu_only" ? "selected" : ""}>Telugu Top Priority Only</option>
+          <option value="region" ${s.language_priority === "region" ? "selected" : ""}>Region Default</option>
+        </select>
+      </div>
+      <div class="form-field">
         <label>Charts & Home Region</label>
         <select id="prof-country">
-          ${["US", "GB", "IN", "CA", "AU", "JP", "KR", "DE", "FR", "BR", "ZZ"]
-            .map((c) => `<option value="${c}" ${s.country === c ? "selected" : ""}>${c === "ZZ" ? "Global" : c}</option>`)
+          ${["IN", "US", "GB", "CA", "AU", "JP", "KR", "DE", "FR", "BR", "ZZ"]
+            .map((c) => `<option value="${c}" ${(s.country || "IN") === c ? "selected" : ""}>${c === "ZZ" ? "Global" : c}</option>`)
             .join("")}
         </select>
       </div>
@@ -552,7 +679,11 @@ function openProfileModal() {
     const updated = await api.updateProfile({
       display_name: card.querySelector("#prof-name").value,
       avatar_color: card.querySelector("#prof-color").value,
-      settings: { ...state.profile.settings, country: card.querySelector("#prof-country").value },
+      settings: {
+        ...state.profile.settings,
+        country: card.querySelector("#prof-country").value,
+        language_priority: card.querySelector("#prof-lang-priority").value,
+      },
     });
     state.profile = updated;
     updateProfileUi();
@@ -700,11 +831,14 @@ function bindGlobalEvents() {
       renderLibrarySidebar();
     } else if (event === "track") {
       updatePlayerBar();
+      savePlaybackSnapshot(true);
     } else if (event === "playback") {
       updatePlayerBar();
       updateTrackRowsPlayingState();
+      savePlaybackSnapshot(true);
     } else if (event === "time") {
       updateProgressUi();
+      savePlaybackSnapshot(false);
     } else if (event === "volume") {
       updateVolumeUi();
     } else if (event === "lyrics") {
@@ -1211,6 +1345,7 @@ function bindGlobalEvents() {
     // Queue actions
     if (target.id === "btn-clear-user-queue") {
       state.userQueue = [];
+      audioEngine.syncAndroidQueue();
       renderRightPanel();
       return;
     }
@@ -1218,6 +1353,7 @@ function bindGlobalEvents() {
     if (remUq) {
       e.stopPropagation();
       state.userQueue.splice(Number(remUq.dataset.removeUserQ), 1);
+      audioEngine.syncAndroidQueue();
       renderRightPanel();
       return;
     }
@@ -1401,6 +1537,71 @@ function bindGlobalEvents() {
     if (cmd === "next") playNext(false);
     else if (cmd === "prev") playPrev();
   };
+  window.__onAndroidAutoAdvanced = (trackJsonStr, queueJsonStr, newIndex) => {
+    try {
+      const nextTrack = JSON.parse(trackJsonStr);
+      if (!nextTrack || !nextTrack.video_id) return;
+      nextTrack.thumbnail = upgradeThumb(nextTrack.thumbnail || "");
+      const prevTrack = state.currentTrack;
+      if (prevTrack && prevTrack.video_id !== nextTrack.video_id) {
+        state.playHistoryStack.push(prevTrack);
+        if (state.playHistoryStack.length > 50) state.playHistoryStack.shift();
+      }
+      if (state.userQueue.length && state.userQueue[0].video_id === nextTrack.video_id) {
+        state.userQueue.shift();
+      } else if (queueJsonStr) {
+        const parsedQ = JSON.parse(queueJsonStr);
+        if (Array.isArray(parsedQ) && parsedQ.length) {
+          state.contextQueue = parsedQ;
+        }
+        if (Number.isInteger(newIndex) && newIndex >= 0) {
+          state.contextIndex = newIndex;
+        }
+      }
+      state.currentTrack = nextTrack;
+      state.currentTime = 0;
+      state.duration = nextTrack.duration_sec || 0;
+      state.isPlaying = true;
+      state.isBuffering = true;
+      audioEngine.loadedVideoId = nextTrack.video_id;
+      audioEngine.pendingResumeTime = 0;
+      setAmbientColorFromImage(nextTrack.thumbnail);
+      emit("track");
+      emit("playback");
+      renderRightPanel();
+      updateTrackRowsPlayingState();
+      savePlaybackSnapshot(true);
+      state.lyrics = null;
+      emit("lyrics");
+      api
+        .getLyrics(nextTrack.video_id, nextTrack.title, nextTrack.artist)
+        .then((lyr) => {
+          if (state.currentTrack?.video_id === nextTrack.video_id) {
+            state.lyrics = lyr;
+            emit("lyrics");
+          }
+        })
+        .catch(() => {});
+    } catch (_) {}
+  };
+  window.addEventListener("pagehide", () => savePlaybackSnapshot(true));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") savePlaybackSnapshot(true);
+  });
+  // Graceful fallback for YouTube image resolutions (sddefault -> hqdefault)
+  document.addEventListener(
+    "error",
+    (e) => {
+      const img = e.target;
+      if (!img || img.tagName !== "IMG") return;
+      const src = img.getAttribute("src") || "";
+      if (src.includes("ytimg.com/vi/") && src.includes("/sddefault.jpg") && !img.dataset.thumbFallback) {
+        img.dataset.thumbFallback = "1";
+        img.src = src.replace("/sddefault.jpg", "/hqdefault.jpg");
+      }
+    },
+    true
+  );
   window.__onAndroidBack = () => {
     if (state.fullscreenOpen) {
       toggleFullscreen(false);
@@ -1552,6 +1753,7 @@ async function init() {
   bindGlobalEvents();
   updateVolumeUi();
   await refreshLibrary();
+  restoreLastPlayback();
   updateNavButtons();
   renderRightPanel();
   await renderRoute(document.getElementById("view-root"));

@@ -1,5 +1,6 @@
 import { api } from "./api.js";
 import { EQ_FREQUENCIES, emit, state } from "./state.js";
+import { upgradeThumb } from "./views.js";
 
 class DualDeckAudioEngine {
   constructor() {
@@ -16,6 +17,8 @@ class DualDeckAudioEngine {
     this.sleepInterval = null;
     this.sleepOnTrackEnd = false;
     this._onTrackEndHandler = null;
+    this.loadedVideoId = null;
+    this.pendingResumeTime = 0;
     this.isAndroid = typeof window.AndroidPlayer !== "undefined";
     if (this.isAndroid) {
       this._setupAndroidCallbacks();
@@ -23,6 +26,36 @@ class DualDeckAudioEngine {
       this._setupDeckListeners(this.deckA, "A");
       this._setupDeckListeners(this.deckB, "B");
     }
+  }
+
+  syncAndroidQueue() {
+    if (!this.isAndroid || !window.AndroidPlayer?.syncQueue) return;
+    try {
+      const s = state.profile.settings || {};
+      const curIdx = Number.isInteger(state.contextIndex) ? state.contextIndex : -1;
+      const beforeAndCurrent = curIdx >= 0 ? (state.contextQueue || []).slice(0, curIdx + 1) : [];
+      const afterCurrent = (state.contextQueue || []).slice(Math.max(0, curIdx + 1));
+      const combined = [...beforeAndCurrent, ...(state.userQueue || []), ...afterCurrent];
+      window.AndroidPlayer.syncQueue(
+        JSON.stringify(combined),
+        curIdx >= 0 ? curIdx : -1,
+        state.repeatMode || "off",
+        s.autoplay !== false,
+        s.audio_quality || "high"
+      );
+    } catch (_) {}
+  }
+
+  syncAndroidModes() {
+    if (!this.isAndroid || !window.AndroidPlayer?.setPlaybackModes) return;
+    try {
+      const s = state.profile.settings || {};
+      window.AndroidPlayer.setPlaybackModes(
+        state.repeatMode || "off",
+        s.autoplay !== false,
+        s.audio_quality || "high"
+      );
+    } catch (_) {}
   }
 
   _setupAndroidCallbacks() {
@@ -131,6 +164,7 @@ class DualDeckAudioEngine {
       window.AndroidPlayer.setVolume(vol * normFactor);
       window.AndroidPlayer.setSpeed(Number(s.playback_speed || 1.0));
       window.AndroidPlayer.applyEqualizer(!!s.eq_enabled, JSON.stringify(s.eq_bands || []));
+      this.syncAndroidModes();
       return;
     }
 
@@ -218,6 +252,14 @@ class DualDeckAudioEngine {
         this._onTrackEndHandler(false);
       }
     });
+
+    deck.addEventListener("error", () => {
+      if (this.activeKey !== key) return;
+      state.isBuffering = false;
+      if (state.profile.settings?.autoplay !== false && this._onTrackEndHandler && !this.crossfading) {
+        this._onTrackEndHandler(false);
+      }
+    });
   }
 
   buildStreamUrl(videoId) {
@@ -225,19 +267,30 @@ class DualDeckAudioEngine {
     return `/api/stream/${encodeURIComponent(videoId)}?quality=${encodeURIComponent(quality)}`;
   }
 
-  async playTrack(track, { useCrossfade = false, contextType = "", contextId = "" } = {}) {
+  async playTrack(track, { useCrossfade = false, contextType = "", contextId = "", resumeFromSec = 0 } = {}) {
     if (!track || !track.video_id) return;
+    if (track.thumbnail) track.thumbnail = upgradeThumb(track.thumbnail);
+    this.loadedVideoId = track.video_id;
+    this.pendingResumeTime = 0;
 
     if (this.isAndroid) {
       state.currentTrack = track;
-      state.currentTime = 0;
+      state.currentTime = resumeFromSec > 3 ? resumeFromSec : 0;
       state.duration = track.duration_sec || 0;
       state.isBuffering = true;
       state.isPlaying = true;
       emit("track");
       emit("playback");
       const src = this.buildStreamUrl(track.video_id);
+      this.syncAndroidQueue();
       window.AndroidPlayer.playTrack(JSON.stringify(track), src);
+      if (resumeFromSec > 3) {
+        setTimeout(() => {
+          if (state.currentTrack?.video_id === track.video_id) {
+            window.AndroidPlayer.seekTo(resumeFromSec);
+          }
+        }, 350);
+      }
       this.applySettings();
       api.recordHistory(track, contextType, contextId).catch(() => {});
       state.lyrics = null;
@@ -301,6 +354,9 @@ class DualDeckAudioEngine {
 
     try {
       await nextDeck.play();
+      if (resumeFromSec > 3) {
+        nextDeck.currentTime = resumeFromSec;
+      }
       state.isBuffering = false;
       state.isPlaying = true;
     } catch (err) {
@@ -329,6 +385,15 @@ class DualDeckAudioEngine {
 
   togglePlayPause() {
     if (!state.currentTrack) return;
+    if (this.loadedVideoId !== state.currentTrack.video_id) {
+      const resumeAt = this.pendingResumeTime || state.currentTime || 0;
+      this.playTrack(state.currentTrack, {
+        contextType: state.contextMeta?.type || "",
+        contextId: state.contextMeta?.id || "",
+        resumeFromSec: resumeAt > 3 ? resumeAt : 0,
+      });
+      return;
+    }
     if (this.isAndroid) {
       window.AndroidPlayer.togglePlayPause();
       return;
@@ -385,6 +450,9 @@ class DualDeckAudioEngine {
     this.sleepOnTrackEnd = false;
     state.sleepTimerEnd = null;
     state.sleepTimerLabel = "";
+    if (this.isAndroid && window.AndroidPlayer?.setSleepOnTrackEnd) {
+      window.AndroidPlayer.setSleepOnTrackEnd(false);
+    }
 
     if (minutesOrMode === "off") {
       emit("sleep");
@@ -392,6 +460,9 @@ class DualDeckAudioEngine {
     }
     if (minutesOrMode === "end") {
       this.sleepOnTrackEnd = true;
+      if (this.isAndroid && window.AndroidPlayer?.setSleepOnTrackEnd) {
+        window.AndroidPlayer.setSleepOnTrackEnd(true);
+      }
       state.sleepTimerLabel = "End of track";
       emit("sleep");
       return;
@@ -406,7 +477,11 @@ class DualDeckAudioEngine {
           this.sleepInterval = null;
           state.sleepTimerEnd = null;
           state.sleepTimerLabel = "";
-          if (!this.activeDeck.paused) this.activeDeck.pause();
+          if (this.isAndroid && window.AndroidPlayer?.pausePlayback) {
+            window.AndroidPlayer.pausePlayback();
+          } else if (!this.activeDeck.paused) {
+            this.activeDeck.pause();
+          }
           state.isPlaying = false;
           emit("playback");
           emit("sleep");

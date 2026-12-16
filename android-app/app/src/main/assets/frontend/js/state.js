@@ -35,9 +35,11 @@ export const state = {
       eq_bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
       playback_speed: 1.0,
       compact_library: false,
-      country: "US",
+      country: "IN",
+      language_priority: "telugu_hindi",
     },
   },
+  lastPlayed: null,
   playlists: [],
   likedTracks: [],
   likedIds: new Set(),
@@ -114,6 +116,7 @@ export function applyLibrarySnapshot(snap) {
   state.savedPlaylists = snap.saved_playlists || [];
   state.downloads = snap.downloads || [];
   state.downloadedIds = new Set(snap.downloaded_ids || []);
+  state.lastPlayed = snap.last_played || null;
   emit("library");
 }
 

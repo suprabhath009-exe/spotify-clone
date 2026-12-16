@@ -1,5 +1,7 @@
 import json
+import math
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -24,7 +26,8 @@ DEFAULT_SETTINGS: Dict[str, Any] = {
     "playback_speed": 1.0,
     "show_friend_activity": False,
     "compact_library": False,
-    "country": "US",
+    "country": "IN",
+    "language_priority": "telugu_hindi",
 }
 
 
@@ -209,6 +212,9 @@ def get_profile() -> Dict[str, Any]:
             row = conn.execute("SELECT * FROM user_profile WHERE id = 1").fetchone()
         stored = json.loads(row["settings_json"] or "{}")
         settings = {**DEFAULT_SETTINGS, **stored}
+        if "language_priority" not in stored and stored.get("country") == "US":
+            settings["country"] = "IN"
+            settings["language_priority"] = "telugu_hindi"
         return {
             "display_name": row["display_name"],
             "avatar_color": row["avatar_color"],
@@ -671,6 +677,7 @@ def delete_download(video_id: str) -> bool:
 def get_library_snapshot() -> Dict[str, Any]:
     liked = list_liked_tracks()
     downloads = list_downloads()
+    recent_one = get_recent_history(1)
     return {
         "profile": get_profile(),
         "playlists": list_playlists(),
@@ -681,6 +688,7 @@ def get_library_snapshot() -> Dict[str, Any]:
         "saved_playlists": list_saved_playlists(),
         "downloads": downloads,
         "downloaded_ids": [d["video_id"] for d in downloads],
+        "last_played": recent_one[0] if recent_one else None,
     }
 
 
@@ -701,7 +709,11 @@ def record_learning_signal(track: Dict[str, Any], signal_type: str, prev_video_i
         return
     t_delta, a_delta = SIGNAL_WEIGHTS.get(signal_type, (0.5, 0.3))
     now = time.time()
-    artist = (track.get("artist") or "").split(",")[0].strip()
+    raw_artists = [
+        a.strip()
+        for a in re.split(r",|&|feat\.|ft\.", track.get("artist") or "", flags=re.IGNORECASE)
+        if a.strip() and a.strip().lower() != "unknown artist"
+    ]
     comp_inc = 1 if signal_type == "complete" else 0
     skip_inc = 1 if signal_type == "skip" else 0
 
@@ -732,7 +744,9 @@ def record_learning_signal(track: Dict[str, Any], signal_type: str, prev_video_i
                 now,
             ),
         )
-        if artist and artist != "Unknown Artist":
+        for idx, artist_name in enumerate(dict.fromkeys(raw_artists)):
+            factor = 1.0 if idx == 0 else 0.7
+            aid = track.get("artist_id", "") if idx == 0 else ""
             conn.execute(
                 """
                 INSERT INTO artist_affinity (artist, artist_id, score, updated_at)
@@ -742,7 +756,7 @@ def record_learning_signal(track: Dict[str, Any], signal_type: str, prev_video_i
                     artist_id = COALESCE(NULLIF(excluded.artist_id, ''), artist_affinity.artist_id),
                     updated_at = excluded.updated_at
                 """,
-                (artist, track.get("artist_id", ""), a_delta, now),
+                (artist_name, aid, a_delta * factor, now),
             )
         if prev_video_id and prev_video_id != vid and signal_type in ("complete", "play"):
             inc = 1.5 if signal_type == "complete" else 0.5
@@ -759,26 +773,99 @@ def record_learning_signal(track: Dict[str, Any], signal_type: str, prev_video_i
 
 
 def get_learning_context(seed_video_id: str = "") -> Dict[str, Any]:
+    now = time.time()
     with get_conn() as conn:
         artists = conn.execute(
-            "SELECT artist, artist_id, score FROM artist_affinity ORDER BY score DESC LIMIT 30"
+            "SELECT artist, artist_id, score FROM artist_affinity ORDER BY score DESC LIMIT 60"
         ).fetchall()
+        artist_scores = {r["artist"].lower(): float(r["score"]) for r in artists}
+
         tracks = conn.execute(
             "SELECT video_id, title, artist, artist_id, album, album_id, duration, duration_sec, thumbnail, affinity_score, completions, skips FROM track_signals"
         ).fetchall()
-        recent = conn.execute(
-            "SELECT video_id, played_at FROM play_history ORDER BY played_at DESC LIMIT 25"
+        track_scores = {r["video_id"]: dict(r) for r in tracks}
+
+        liked_rows = conn.execute("SELECT video_id, artist FROM liked_tracks").fetchall()
+        liked_ids = {r["video_id"] for r in liked_rows}
+        for r in liked_rows:
+            art = (r["artist"] or "").split(",")[0].strip().lower()
+            if art:
+                artist_scores[art] = artist_scores.get(art, 0.0) + 1.5
+
+        followed_rows = conn.execute("SELECT name FROM followed_artists").fetchall()
+        followed_artists = set()
+        for r in followed_rows:
+            n = (r["name"] or "").strip().lower()
+            if n:
+                followed_artists.add(n)
+                artist_scores[n] = artist_scores.get(n, 0.0) + 3.0
+
+        recent_rows = conn.execute(
+            "SELECT video_id, title, artist, played_at FROM play_history ORDER BY played_at DESC LIMIT 150"
         ).fetchall()
+        recent_ordered: List[str] = []
+        recent_seen = set()
+        recent_meta: List[Dict[str, str]] = []
+        history_track_boosts: Dict[str, float] = {}
+        history_artist_boosts: Dict[str, float] = {}
+        for r in recent_rows:
+            vid = r["video_id"]
+            age_hours = max(0.0, (now - float(r["played_at"] or now)) / 3600.0)
+            decay = math.exp(-age_hours / 72.0)
+            if vid not in recent_seen and len(recent_ordered) < 30:
+                recent_seen.add(vid)
+                recent_ordered.append(vid)
+                if len(recent_meta) < 10:
+                    recent_meta.append({"video_id": vid, "title": r["title"], "artist": r["artist"]})
+            history_track_boosts[vid] = history_track_boosts.get(vid, 0.0) + decay
+            prim = (r["artist"] or "").split(",")[0].strip().lower()
+            if prim and prim != "unknown artist":
+                history_artist_boosts[prim] = history_artist_boosts.get(prim, 0.0) + decay * 0.9
+
+        for art, boost in history_artist_boosts.items():
+            artist_scores[art] = artist_scores.get(art, 0.0) + min(8.0, boost)
+
+        seed_candidates = []
+        for vid, h_boost in history_track_boosts.items():
+            if vid == seed_video_id:
+                continue
+            sig = track_scores.get(vid) or {}
+            aff = float(sig.get("affinity_score", 0.0))
+            skips = int(sig.get("skips", 0))
+            like_bonus = 4.0 if vid in liked_ids else 0.0
+            score = h_boost * 2.5 + aff * 0.5 + like_bonus - skips * 3.0
+            if score > 0.5:
+                seed_candidates.append((vid, score))
+        for vid in liked_ids:
+            if vid != seed_video_id and vid not in history_track_boosts:
+                seed_candidates.append((vid, 3.5))
+        seed_candidates.sort(key=lambda x: x[1], reverse=True)
+        top_affinity_seeds = []
+        for vid, _ in seed_candidates:
+            if vid not in top_affinity_seeds:
+                top_affinity_seeds.append(vid)
+            if len(top_affinity_seeds) >= 3:
+                break
+
         transitions = []
         if seed_video_id:
             transitions = conn.execute(
                 "SELECT next_video_id, weight FROM track_transitions WHERE prev_video_id = ? ORDER BY weight DESC LIMIT 15",
                 (seed_video_id,),
             ).fetchall()
+
+        settings = get_profile().get("settings", DEFAULT_SETTINGS)
         return {
-            "artist_scores": {r["artist"].lower(): r["score"] for r in artists},
+            "artist_scores": artist_scores,
             "top_artist_ids": [r["artist_id"] for r in artists if r["artist_id"] and r["score"] > 1.0][:5],
-            "track_scores": {r["video_id"]: dict(r) for r in tracks},
-            "recent_ids": [r["video_id"] for r in recent],
+            "track_scores": track_scores,
+            "recent_ids": recent_ordered,
             "transitions": {r["next_video_id"]: r["weight"] for r in transitions},
+            "liked_ids": liked_ids,
+            "followed_artists": followed_artists,
+            "history_track_boosts": history_track_boosts,
+            "top_affinity_seeds": top_affinity_seeds,
+            "recent_tracks_meta": recent_meta,
+            "language_priority": settings.get("language_priority", "telugu_hindi"),
+            "country": settings.get("country", "IN"),
         }

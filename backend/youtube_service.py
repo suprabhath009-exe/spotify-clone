@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import re
 import time
 from pathlib import Path
@@ -10,9 +11,96 @@ from ytmusicapi import YTMusic
 
 from .db import DOWNLOADS_DIR
 
-_ytm = YTMusic()
+_ytm = YTMusic(location="IN")
 _ttl_cache: Dict[str, Tuple[float, Any]] = {}
 _stream_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+_bg_pool = ThreadPoolExecutor(max_workers=4)
+
+TELUGU_CHART_PLAYLIST_ID = "PL4fGSI1pDJn5ALuqpEj_YZ8mEyw9WN8jd"
+HINDI_CHART_PLAYLIST_ID = "PL4fGSI1pDJn5RgLW0Sb_zECecWdH_4zOX"
+
+_GOOGLE_WH_RE = re.compile(r"=w\d+-h\d+")
+_GOOGLE_S_RE = re.compile(r"=s\d+(?=[-&?]|$)")
+_YTIMG_LOW_RE = re.compile(r"/(default|mqdefault)\.(jpg|webp)$")
+_TITLE_NOISE_RE = re.compile(r"\s*[(\[](?:official|lyrical|full|video|audio|hd|4k|from|feat\.?|ft\.?).*?[)\]]", re.IGNORECASE)
+
+_TELUGU_HINTS = (
+    "telugu", "tollywood", "devi sri prasad", "dsp", "thaman", "s. thaman", "ss thaman",
+    "anirudh", "sid sriram", "anurag kulkarni", "ram miriyala", "bheems ceciroleo",
+    "keeravani", "m.m. keeravani", "manisharma", "mani sharma", "mickey j meyer",
+    "gopi sundar", "vivek sagar", "hesham abdul", "mangli", "sunitha", "geetha madhuri",
+    "sp balasubrahmanyam", "ks chitra", "k. s. chithra", "karthik", "chinmayi",
+    "sai abhyankkar", "aditya music", "lahari music", "saregama telugu", "t-series telugu",
+    "sony music south", "mango music", "geetha arts", "mythri movie", "pushpa", "devara",
+    "kalki", "rrr", "guntur kaaram", "hi nanna", "tillu", "hanuman", "salaar", "game changer",
+    "daaku maharaaj", "thandel", "kubera", "court", "dude", "ranabaali", "jaabilamma",
+    "premalo", "nuvvunte", "maate", "butta bomma", "srivalli", "oo antava", "naatu naatu",
+    "samajavaragamana", "inkem inkem", "yeshanagula", "chuttamalle", "kasarla shyam",
+    "ramajogayya sastry", "chandrabose", "sirivennela", "ananta sriram", "ramya behara",
+)
+
+_HINDI_HINTS = (
+    "hindi", "bollywood", "arijit singh", "pritam", "a.r. rahman", "ar rahman",
+    "vishal-shekhar", "vishal mishra", "sachin-jigar", "tanishk bagchi", "mithoon",
+    "badshah", "yo yo honey singh", "jubin nautiyal", "atif aslam", "sonu nigam",
+    "shaan", "mohit chauhan", "neha kakkar", "sunidhi chauhan", "kumar sanu", "udit narayan",
+    "alka yagnik", "armaan malik", "darshan raval", "b praak", "jaani", "diljit dosanjh",
+    "karan aujla", "ap dhillon", "anuv jain", "prateek kuhad", "t-series", "zee music",
+    "yrf", "sony music india", "saregama music", "aashiqui", "brahmastra", "animal",
+    "jawan", "pathaan", "stree", "saiyaara", "dhurandhar", "ishq", "pyaar", "dil", "tum", "tera", "meri",
+)
+
+
+def _upgrade_thumb_url(url: str) -> str:
+    if not url:
+        return ""
+    u = url.strip()
+    if u.startswith("//"):
+        u = "https:" + u
+    if "googleusercontent.com" in u or "ggpht.com" in u:
+        u = _GOOGLE_WH_RE.sub("=w720-h720", u)
+        u = _GOOGLE_S_RE.sub("=s720", u)
+    elif "i.ytimg.com/vi/" in u or "img.youtube.com/vi/" in u:
+        u = _YTIMG_LOW_RE.sub("/hqdefault.jpg", u)
+    return u
+
+
+def _normalize_title_key(title: str) -> str:
+    cleaned = _TITLE_NOISE_RE.sub("", title or "").lower()
+    return re.sub(r"[^a-z0-9\u0c00-\u0c7f\u0900-\u097f]+", " ", cleaned).strip()
+
+
+def _detect_language(track: Dict[str, Any]) -> str:
+    text = f"{track.get('title', '')} {track.get('artist', '')} {track.get('album', '')}".lower()
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in text):
+        return "telugu"
+    if any("\u0900" <= ch <= "\u097f" for ch in text):
+        return "hindi"
+    t_hits = sum(1 for h in _TELUGU_HINTS if h in text)
+    h_hits = sum(1 for h in _HINDI_HINTS if h in text)
+    if t_hits > 0 and t_hits >= h_hits:
+        return "telugu"
+    if h_hits > 0:
+        return "hindi"
+    return "other"
+
+
+def _deduplicate_tracks(tracks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    seen_ids = set()
+    seen_titles = set()
+    out: List[Dict[str, Any]] = []
+    for tr in tracks:
+        vid = tr.get("video_id")
+        if not vid or vid in seen_ids:
+            continue
+        tkey = _normalize_title_key(tr.get("title", ""))
+        if tkey and tkey in seen_titles:
+            continue
+        seen_ids.add(vid)
+        if tkey:
+            seen_titles.add(tkey)
+        out.append(tr)
+    return out
 
 
 def _cache_get(key: str, max_age: float = 300.0) -> Optional[Any]:
@@ -36,9 +124,9 @@ def _pick_thumb(thumbs: Any, fallback_vid: str = "") -> str:
         best = max(thumbs, key=lambda t: (t.get("width", 0) or 0) * (t.get("height", 0) or 0))
         url = best.get("url", "")
         if url:
-            return url
+            return _upgrade_thumb_url(url)
     if isinstance(thumbs, str) and thumbs:
-        return thumbs
+        return _upgrade_thumb_url(thumbs)
     if fallback_vid:
         return f"https://i.ytimg.com/vi/{fallback_vid}/hqdefault.jpg"
     return ""
@@ -336,37 +424,87 @@ def get_mood_playlists(params: str) -> List[Dict[str, Any]]:
     return _cache_set(cache_key, res)
 
 
-def get_charts(country: str = "US") -> Dict[str, Any]:
-    cache_key = f"charts:{country}"
+def get_regional_language_tracks(language_priority: str = "telugu_hindi") -> List[Dict[str, Any]]:
+    cache_key = f"regional:{language_priority}"
+    cached = _cache_get(cache_key, max_age=1200)
+    if cached:
+        return cached
+
+    def _safe_pl(pid: str) -> List[Dict[str, Any]]:
+        try:
+            return get_playlist_detail(pid, limit=25).get("tracks", [])
+        except Exception:
+            return []
+
+    def _safe_search_songs(q: str) -> List[Dict[str, Any]]:
+        try:
+            return search_youtube_music(q, "songs", limit=15).get("songs", [])
+        except Exception:
+            return []
+
+    f_telugu_pl = _bg_pool.submit(_safe_pl, TELUGU_CHART_PLAYLIST_ID)
+    f_telugu_s = _bg_pool.submit(_safe_search_songs, "Latest Telugu Hit Songs")
+    f_hindi_pl = _bg_pool.submit(_safe_pl, HINDI_CHART_PLAYLIST_ID) if language_priority != "telugu_only" else None
+
+    telugu_clean = _deduplicate_tracks(f_telugu_pl.result() + f_telugu_s.result())
+    hindi_clean = _deduplicate_tracks(f_hindi_pl.result()) if f_hindi_pl else []
+
+    if language_priority == "telugu_only":
+        combined = telugu_clean[:25]
+    elif language_priority == "hindi_telugu":
+        combined = _deduplicate_tracks(hindi_clean[:15] + telugu_clean[:10])
+    else:
+        combined = _deduplicate_tracks(telugu_clean[:16] + hindi_clean[:8])
+
+    if combined:
+        _cache_set(cache_key, combined)
+    return combined
+
+
+def get_charts(country: str = "IN", language_priority: str = "telugu_hindi") -> Dict[str, Any]:
+    cache_key = f"charts:{country}:{language_priority}"
     cached = _cache_get(cache_key, max_age=900)
     if cached:
         return cached
     raw = _ytm.get_charts(country=country)
     chart_video_playlists = [_normalize_card(v, "playlist") for v in raw.get("videos", []) or [] if v.get("playlistId")]
-    tracks: List[Dict[str, Any]] = []
-    # Fetch actual top tracks from the Top 100 / Daily Top chart playlist
-    preferred = next(
-        (p for p in chart_video_playlists if "top 100" in p["title"].lower() and "live" not in p["title"].lower()),
-        chart_video_playlists[-1] if chart_video_playlists else None,
-    )
-    if preferred and preferred.get("browse_id"):
-        try:
-            pl_detail = get_playlist_detail(preferred["browse_id"], limit=30)
-            tracks = pl_detail.get("tracks", [])
-        except Exception:
-            tracks = []
-    if not tracks:
-        tracks = [t for t in (normalize_track(v) for v in raw.get("videos", []) or []) if t]
-
-    artists = [_normalize_card(a, "artist") for a in raw.get("artists", []) or []]
+    language_playlists = [_normalize_card(v, "playlist") for v in raw.get("languages", []) or [] if v.get("playlistId")]
     genres = [_normalize_card(g, "playlist") for g in raw.get("genres", []) or []]
+    all_playlists = chart_video_playlists + language_playlists + genres
+
+    if country == "IN" or language_priority != "region":
+        telugu_pls = [p for p in all_playlists if "telugu" in p["title"].lower() or p.get("browse_id") == TELUGU_CHART_PLAYLIST_ID]
+        hindi_pls = [p for p in all_playlists if "hindi" in p["title"].lower() or p.get("browse_id") == HINDI_CHART_PLAYLIST_ID]
+        other_pls = [p for p in all_playlists if p not in telugu_pls and p not in hindi_pls]
+        all_playlists = telugu_pls + hindi_pls + other_pls
+
+    tracks: List[Dict[str, Any]] = []
+    if language_priority != "region" and (country == "IN" or language_priority in ("telugu_hindi", "telugu_only", "hindi_telugu")):
+        tracks = get_regional_language_tracks(language_priority)
+
+    if not tracks:
+        preferred = next(
+            (p for p in chart_video_playlists if "top 100" in p["title"].lower() and "live" not in p["title"].lower()),
+            chart_video_playlists[-1] if chart_video_playlists else None,
+        )
+        if preferred and preferred.get("browse_id"):
+            try:
+                pl_detail = get_playlist_detail(preferred["browse_id"], limit=30)
+                tracks = pl_detail.get("tracks", [])
+            except Exception:
+                tracks = []
+        if not tracks:
+            tracks = [t for t in (normalize_track(v) for v in raw.get("videos", []) or []) if t]
+
+    tracks = _deduplicate_tracks(tracks)
+    artists = [_normalize_card(a, "artist") for a in raw.get("artists", []) or []]
     countries = raw.get("countries", {}).get("options", [])
     res = {
         "country": country,
         "countries": countries,
         "tracks": tracks,
         "artists": artists,
-        "playlists": chart_video_playlists + genres,
+        "playlists": all_playlists,
     }
     return _cache_set(cache_key, res)
 
@@ -485,36 +623,66 @@ def get_radio_tracks(video_id: str, limit: int = 25) -> List[Dict[str, Any]]:
         return []
 
 
+def _tokenize_vibe(text: str) -> set:
+    stop = {"the", "from", "song", "songs", "video", "audio", "official", "full", "lyrical", "with", "and", "feat"}
+    return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if len(w) >= 3 and w not in stop}
+
+
 def get_smart_next_tracks(video_id: str, learning_ctx: Dict[str, Any], limit: int = 25) -> List[Dict[str, Any]]:
     """
-    Smart next-song recommender combining:
-    1) YouTube Music Watch/Radio candidates for the current track
-    2) Positive-affinity artist & track signals learned from completions, likes, and playlist adds
-    3) Transition co-occurrence weights (what the user enjoys right after this song)
-    4) Penalties for recent plays and early skips + artist-streak diversity clamping
+    Spotify-style multi-stage recommender combining:
+    1) Current track Watch Radio + taste-profile radio seeded from user's listening history
+    2) Time-decayed listening history, completions, likes, followed artists, and playlist adds
+    3) Language priority (Telugu #1, Hindi #2) modulated by user's recent listening shift
+    4) Track-to-track Markov transition weights + vibe token similarity
+    5) Skip penalties, strong recent-play exclusion, deduplication, and artist diversity spacing
     """
     candidates: Dict[str, Tuple[Dict[str, Any], float]] = {}
 
-    # 1. Watch radio from current track (ordered by YT relevance)
-    radio = get_radio_tracks(video_id, limit=30)
-    for idx, t in enumerate(radio):
-        if t["video_id"] == video_id:
-            continue
-        base_rel = max(1.0, 12.0 - idx * 0.35)
-        candidates[t["video_id"]] = (t, base_rel)
-
-    # 2. Blend in candidates from user's top-affinity tracks/artists
     track_scores = learning_ctx.get("track_scores") or {}
     transitions = learning_ctx.get("transitions") or {}
     artist_scores = learning_ctx.get("artist_scores") or {}
     recent_ids = learning_ctx.get("recent_ids") or []
-    recent_set = set(recent_ids[:10])
+    very_recent_set = set(recent_ids[:14])
+    recent_set = set(recent_ids)
+    liked_ids = learning_ctx.get("liked_ids") or set()
+    followed_artists = learning_ctx.get("followed_artists") or set()
+    history_boosts = learning_ctx.get("history_track_boosts") or {}
+    top_seeds = learning_ctx.get("top_affinity_seeds") or []
+    recent_meta = learning_ctx.get("recent_tracks_meta") or []
+    lang_priority = learning_ctx.get("language_priority") or "telugu_hindi"
 
-    # Add positive-affinity learned tracks as candidate pool
+    f_main = _bg_pool.submit(get_radio_tracks, video_id, 28)
+    seed_futs = [_bg_pool.submit(get_radio_tracks, s, 12) for s in top_seeds[:2]]
+    f_regional = _bg_pool.submit(get_regional_language_tracks, lang_priority)
+
+    main_radio = f_main.result()
+    for idx, t in enumerate(main_radio):
+        vid = t.get("video_id")
+        if vid and vid != video_id:
+            candidates[vid] = (t, max(1.5, 13.0 - idx * 0.35))
+
+    for s_idx, fut in enumerate(seed_futs):
+        seed_weight = 8.0 if s_idx == 0 else 6.5
+        try:
+            seed_list = fut.result()
+        except Exception:
+            seed_list = []
+        for idx, t in enumerate(seed_list):
+            vid = t.get("video_id")
+            if not vid or vid == video_id:
+                continue
+            rel = max(1.0, seed_weight - idx * 0.35)
+            if vid not in candidates:
+                candidates[vid] = (t, rel)
+            else:
+                tr0, sc0 = candidates[vid]
+                candidates[vid] = (tr0, sc0 + rel * 0.45)
+
     for vid, sig in track_scores.items():
-        if vid == video_id or sig.get("affinity_score", 0) <= 0.5:
+        if vid == video_id or vid in very_recent_set or vid in candidates:
             continue
-        if vid not in candidates and sig.get("title"):
+        if (float(sig.get("affinity_score", 0)) > 1.0 or vid in liked_ids) and sig.get("title"):
             candidates[vid] = (
                 {
                     "video_id": vid,
@@ -525,51 +693,114 @@ def get_smart_next_tracks(video_id: str, learning_ctx: Dict[str, Any], limit: in
                     "album_id": sig.get("album_id", ""),
                     "duration": sig.get("duration", ""),
                     "duration_sec": sig.get("duration_sec", 0),
-                    "thumbnail": sig.get("thumbnail", ""),
+                    "thumbnail": _upgrade_thumb_url(sig.get("thumbnail", "")),
                     "is_explicit": False,
                     "views": "",
                     "video_type": "",
                 },
-                3.0,
+                3.5,
             )
 
-    # 3. Blend in fresh discovery tracks from current trending charts so next songs stay new
     try:
-        chart_tracks = get_charts("US").get("tracks", [])
-        for tr in chart_tracks[:6]:
+        regional_tracks = f_regional.result()
+        for idx, tr in enumerate(regional_tracks[:14]):
             vid = tr.get("video_id")
-            if vid and vid != video_id and vid not in candidates and vid not in recent_set:
-                candidates[vid] = (tr, 4.2)
+            if vid and vid != video_id and vid not in very_recent_set:
+                if vid not in candidates:
+                    candidates[vid] = (tr, max(1.5, 5.2 - idx * 0.2))
+                else:
+                    tr0, sc0 = candidates[vid]
+                    candidates[vid] = (tr0, sc0 + 1.2)
     except Exception:
         pass
 
-    # Score all candidates
+    recent_telugu = sum(1 for m in recent_meta if _detect_language(m) == "telugu")
+    recent_hindi = sum(1 for m in recent_meta if _detect_language(m) == "hindi")
+    recent_vibe_tokens = set()
+    for m in recent_meta:
+        recent_vibe_tokens |= _tokenize_vibe(f"{m.get('title', '')} {m.get('artist', '')}")
+    main_seed_lang = _detect_language(main_radio[0]) if main_radio else "other"
+
     scored: List[Tuple[float, Dict[str, Any]]] = []
     for vid, (track, base_score) in candidates.items():
-        primary_artist = (track.get("artist") or "").split(",")[0].strip().lower()
-        a_aff = float(artist_scores.get(primary_artist, 0.0)) * 0.65
+        artists = [
+            a.strip().lower()
+            for a in re.split(r",|&|feat\.|ft\.", track.get("artist") or "", flags=re.IGNORECASE)
+            if a.strip()
+        ]
+        a_aff = 0.0
+        followed_bonus = 0.0
+        for idx, art in enumerate(artists):
+            w = 0.75 if idx == 0 else 0.45
+            a_aff += float(artist_scores.get(art, 0.0)) * w
+            if art in followed_artists:
+                followed_bonus = 4.0
+
         t_sig = track_scores.get(vid) or {}
         t_aff = float(t_sig.get("affinity_score", 0.0)) * 0.75
-        skip_pen = float(t_sig.get("skips", 0)) * 3.0
-        trans_boost = float(transitions.get(vid, 0.0)) * 1.4
-        recent_pen = 18.0 if vid in recent_set else 0.0
-        novelty = 1.5 if vid not in track_scores else 0.0
-        final_score = base_score + a_aff + t_aff + trans_boost + novelty - skip_pen - recent_pen
+        comp = int(t_sig.get("completions", 0))
+        skips = int(t_sig.get("skips", 0))
+        comp_bonus = ((comp / (comp + skips)) - 0.5) * 4.0 if (comp + skips) > 0 else 0.0
+        skip_pen = skips * 4.5
+        like_bonus = 3.5 if vid in liked_ids else 0.0
+        hist_boost = min(5.0, float(history_boosts.get(vid, 0.0)) * 1.4)
+        trans_boost = float(transitions.get(vid, 0.0)) * 1.8
+
+        lang = _detect_language(track)
+        if lang_priority == "telugu_only":
+            lang_boost = 6.0 if lang == "telugu" else -3.0
+        elif lang_priority == "hindi_telugu":
+            if lang == "hindi":
+                lang_boost = 4.2 + min(2.0, recent_hindi * 0.35)
+            elif lang == "telugu":
+                lang_boost = 2.4 + min(1.5, recent_telugu * 0.25)
+            else:
+                lang_boost = 0.0
+        elif lang_priority == "region":
+            lang_boost = 0.0
+        else:
+            if lang == "telugu":
+                lang_boost = 4.8 + min(2.5, recent_telugu * 0.35)
+            elif lang == "hindi":
+                lang_boost = 2.2 + min(1.8, recent_hindi * 0.25)
+            else:
+                lang_boost = 1.5 if main_seed_lang == "other" else -0.5
+
+        cand_tokens = _tokenize_vibe(f"{track.get('title', '')} {track.get('artist', '')}")
+        vibe_boost = min(3.0, len(cand_tokens & recent_vibe_tokens) * 0.8)
+        recent_pen = 28.0 if vid in very_recent_set else (9.0 if vid in recent_set else 0.0)
+        novelty = 1.8 if (vid not in track_scores and vid not in recent_set) else 0.0
+
+        final_score = (
+            base_score + a_aff + followed_bonus + t_aff + comp_bonus
+            + like_bonus + hist_boost + trans_boost + lang_boost + vibe_boost
+            + novelty - skip_pen - recent_pen
+        )
         scored.append((final_score, track))
 
     scored.sort(key=lambda x: x[0], reverse=True)
 
-    # Diversity pass: avoid 3+ consecutive tracks from the exact same artist
     ordered: List[Dict[str, Any]] = []
     deferred: List[Dict[str, Any]] = []
-    last_artists: List[str] = []
+    seen_titles = set()
+    artist_counts: Dict[str, int] = {}
+    last_artist = ""
+
     for _, tr in scored:
+        tkey = _normalize_title_key(tr.get("title", ""))
+        if tkey and tkey in seen_titles:
+            continue
+        if tkey:
+            seen_titles.add(tkey)
         art = (tr.get("artist") or "").split(",")[0].strip().lower()
-        if len(last_artists) >= 2 and last_artists[-1] == art and last_artists[-2] == art:
+        cnt = artist_counts.get(art, 0)
+        if art and (art == last_artist or cnt >= 3):
             deferred.append(tr)
             continue
         ordered.append(tr)
-        last_artists.append(art)
+        if art:
+            last_artist = art
+            artist_counts[art] = cnt + 1
         if len(ordered) >= limit:
             break
     for tr in deferred:
@@ -579,48 +810,88 @@ def get_smart_next_tracks(video_id: str, learning_ctx: Dict[str, Any], limit: in
     return ordered[:limit]
 
 
-def get_home_feed(country: str = "US", recent_history: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
-    charts = get_charts(country=country)
-    moods = get_moods_and_genres()
+def get_home_feed(
+    country: str = "IN",
+    recent_history: Optional[List[Dict[str, Any]]] = None,
+    learning_ctx: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    lang_priority = (learning_ctx or {}).get("language_priority", "telugu_hindi")
 
-    # Fetch featured playlists from top mood categories (cached)
+    f_charts = _bg_pool.submit(get_charts, country, lang_priority)
+    f_moods = _bg_pool.submit(get_moods_and_genres)
+    f_regional = _bg_pool.submit(get_regional_language_tracks, lang_priority) if (lang_priority != "region" or country == "IN") else None
+    f_tel_pls = _bg_pool.submit(search_youtube_music, "Telugu Hit Songs Playlist", "playlists", 6) if (lang_priority != "region" or country == "IN") else None
+    f_hin_pls = _bg_pool.submit(search_youtube_music, "Hindi Hit Songs Playlist", "playlists", 4) if (lang_priority != "region" and lang_priority != "telugu_only") else None
+
+    charts = f_charts.result()
+    moods = f_moods.result()
+    regional = f_regional.result() if f_regional else []
+
+    tracks = _deduplicate_tracks(regional + (charts.get("tracks") or []))
+
+    # Featured Playlists: Telugu first, Hindi next, then Mood playlists
     featured_playlists: List[Dict[str, Any]] = []
-    mood_list = (moods.get("Moods & moments") or [])[:3] + (moods.get("Genres") or [])[:3]
+    seen_ids = set()
+
+    def _add_pl(p: Dict[str, Any]):
+        bid = p.get("browse_id")
+        if bid and bid not in seen_ids:
+            seen_ids.add(bid)
+            featured_playlists.append(p)
+
+    for p in charts.get("playlists") or []:
+        if "telugu" in p.get("title", "").lower():
+            _add_pl(p)
+    if f_tel_pls:
+        try:
+            for p in f_tel_pls.result().get("playlists", [])[:5]:
+                _add_pl(p)
+        except Exception:
+            pass
+    for p in charts.get("playlists") or []:
+        if "hindi" in p.get("title", "").lower():
+            _add_pl(p)
+    if f_hin_pls:
+        try:
+            for p in f_hin_pls.result().get("playlists", [])[:3]:
+                _add_pl(p)
+        except Exception:
+            pass
+
+    mood_list = (moods.get("Moods & moments") or [])[:2] + (moods.get("Genres") or [])[:2]
     for m in mood_list:
         params = m.get("params")
         if not params:
             continue
         try:
-            pls = get_mood_playlists(params)[:4]
-            featured_playlists.extend(pls)
+            for p in get_mood_playlists(params)[:3]:
+                _add_pl(p)
         except Exception:
             continue
 
-    # Deduplicate featured playlists
-    seen_ids = set()
-    unique_featured = []
-    for p in featured_playlists:
-        bid = p.get("browse_id")
-        if bid and bid not in seen_ids:
-            seen_ids.add(bid)
-            unique_featured.append(p)
-
-    # Personalized "Made For You" radio recommendations from most recent track
+    seed_vid = recent_history[0]["video_id"] if recent_history else (tracks[0]["video_id"] if tracks else "5NV6Rdv1a3I")
     made_for_you: List[Dict[str, Any]] = []
-    seed_vid = recent_history[0]["video_id"] if recent_history else (charts["tracks"][0]["video_id"] if charts["tracks"] else "5NV6Rdv1a3I")
     if seed_vid:
-        made_for_you = get_radio_tracks(seed_vid, limit=14)
+        made_for_you = get_smart_next_tracks(seed_vid, learning_ctx or {}, limit=12)
 
-    # Fresh new song suggestions seeded from current Trending tracks (excluding already-trending & recently played)
-    trending_ids = {t["video_id"] for t in charts["tracks"]}
+    trending_ids = {t["video_id"] for t in tracks}
     recent_ids = {r["video_id"] for r in (recent_history or [])}
     trending_suggestions: List[Dict[str, Any]] = []
     seen_sugg = set(trending_ids | recent_ids)
-    for seed_tr in charts["tracks"][:3]:
-        for cand in get_radio_tracks(seed_tr["video_id"], limit=10):
+    seen_sugg_titles = set()
+    radio_futs = [_bg_pool.submit(get_radio_tracks, seed_tr["video_id"], 10) for seed_tr in tracks[:3]]
+    for fut in radio_futs:
+        try:
+            cands = fut.result()
+        except Exception:
+            cands = []
+        for cand in cands:
             vid = cand["video_id"]
-            if vid not in seen_sugg:
+            tkey = _normalize_title_key(cand.get("title", ""))
+            if vid not in seen_sugg and (not tkey or tkey not in seen_sugg_titles):
                 seen_sugg.add(vid)
+                if tkey:
+                    seen_sugg_titles.add(tkey)
                 trending_suggestions.append(cand)
             if len(trending_suggestions) >= 12:
                 break
@@ -628,12 +899,12 @@ def get_home_feed(country: str = "US", recent_history: Optional[List[Dict[str, A
             break
 
     return {
-        "quick_picks": charts["tracks"][:6],
-        "trending_tracks": charts["tracks"][:15],
+        "quick_picks": tracks[:6],
+        "trending_tracks": tracks[:15],
         "trending_suggestions": trending_suggestions[:12],
         "top_artists": charts["artists"][:12],
         "chart_playlists": charts["playlists"][:10],
-        "featured_playlists": unique_featured[:16],
+        "featured_playlists": featured_playlists[:16],
         "made_for_you": made_for_you[:12],
         "moods": moods,
         "countries": charts.get("countries", []),

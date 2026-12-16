@@ -15,13 +15,13 @@ async function request(url, options = {}) {
 }
 
 export const api = {
-  getHome: (country = "US") => request(`/api/home?country=${encodeURIComponent(country)}`),
+  getHome: (country = "IN") => request(`/api/home?country=${encodeURIComponent(country)}`),
   getSearchSuggestions: (q) => request(`/api/search/suggestions?q=${encodeURIComponent(q)}`),
   search: (q, filter = "all", limit = 20) =>
     request(`/api/search?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(filter)}&limit=${limit}`),
   getMoods: () => request("/api/moods"),
   getMoodPlaylists: (params) => request(`/api/moods/playlists?params=${encodeURIComponent(params)}`),
-  getCharts: (country = "US") => request(`/api/charts?country=${encodeURIComponent(country)}`),
+  getCharts: (country = "IN") => request(`/api/charts?country=${encodeURIComponent(country)}`),
   getArtist: (id) => request(`/api/artist/${encodeURIComponent(id)}`),
   getAlbum: (id) => request(`/api/album/${encodeURIComponent(id)}`),
   getYtPlaylist: (id) => request(`/api/yt-playlist/${encodeURIComponent(id)}`),

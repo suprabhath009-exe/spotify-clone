@@ -4,22 +4,28 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.media.audiofx.Equalizer
 import android.net.Uri
-import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @OptIn(UnstableApi::class)
 class PlaybackService : MediaSessionService() {
@@ -28,10 +34,25 @@ class PlaybackService : MediaSessionService() {
     private lateinit var player: ExoPlayer
     private var equalizer: Equalizer? = null
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val queueLock = Any()
+    private val isAdvancing = AtomicBoolean(false)
+
+    private val nativeQueue = mutableListOf<JSONObject>()
+    private var nativeQueueIndex: Int = -1
+    private var currentTrackJson: JSONObject? = null
+    private var repeatMode: String = "off"
+    private var autoplayEnabled: Boolean = true
+    private var audioQuality: String = "high"
+    private var sleepOnTrackEnd: Boolean = false
+    private var retryCountForCurrent: Int = 0
+
     companion object {
         var instance: PlaybackService? = null
             private set
         var onTrackEndedCallback: (() -> Unit)? = null
+        var onAutoAdvancedCallback: ((String, String, Int) -> Unit)? = null
         var onStateChangedCallback: ((Boolean, Boolean, Long, Long) -> Unit)? = null
         var onExternalNextPrevCallback: ((String) -> Unit)? = null
     }
@@ -48,6 +69,11 @@ class PlaybackService : MediaSessionService() {
             .setUpstreamDataSourceFactory(upstreamFactory)
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
 
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 500, 1_500)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
         val audioAttrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
@@ -55,6 +81,7 @@ class PlaybackService : MediaSessionService() {
 
         player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(DefaultMediaSourceFactory(cacheFactory))
+            .setLoadControl(loadControl)
             .setAudioAttributes(audioAttrs, true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
@@ -63,13 +90,17 @@ class PlaybackService : MediaSessionService() {
         player.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
-                    onTrackEndedCallback?.invoke()
+                    handleTrackEnded()
                 }
                 notifyUi()
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 notifyUi()
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                handlePlayerError()
             }
 
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -94,14 +125,167 @@ class PlaybackService : MediaSessionService() {
                     playerCommand: Int
                 ): Int {
                     if (playerCommand == Player.COMMAND_SEEK_TO_NEXT || playerCommand == Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM) {
-                        onExternalNextPrevCallback?.invoke("next")
+                        advanceToNextNatively(isAutoEnd = false)
                     } else if (playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS || playerCommand == Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM) {
-                        onExternalNextPrevCallback?.invoke("prev")
+                        if (currentPositionMs() > 3000L) {
+                            seekToMs(0L)
+                        } else {
+                            stepPrevNatively()
+                        }
                     }
                     return super.onPlayerCommandRequest(session, controller, playerCommand)
                 }
             })
             .build()
+    }
+
+    private fun handleTrackEnded() {
+        if (sleepOnTrackEnd) {
+            sleepOnTrackEnd = false
+            onTrackEndedCallback?.invoke()
+            notifyUi()
+            return
+        }
+        if (repeatMode == "one" && currentTrackJson != null) {
+            player.seekTo(0L)
+            player.play()
+            notifyUi()
+            return
+        }
+        advanceToNextNatively(isAutoEnd = true)
+    }
+
+    private fun handlePlayerError() {
+        val track = currentTrackJson ?: return
+        val vid = track.optString("video_id")
+        if (vid.isEmpty()) return
+        val app = application as SpotifyApp
+        if (retryCountForCurrent < 1) {
+            retryCountForCurrent += 1
+            bgExecutor.execute {
+                app.ytEngine.invalidateStream(vid)
+                val url = "http://127.0.0.1:${app.serverPort}/api/stream/$vid?quality=$audioQuality"
+                mainHandler.post {
+                    if (currentTrackJson?.optString("video_id") == vid) {
+                        playStreamInternal(track, url, resetRetry = false)
+                    }
+                }
+            }
+        } else if (autoplayEnabled) {
+            advanceToNextNatively(isAutoEnd = false)
+        }
+    }
+
+    fun advanceToNextNatively(isAutoEnd: Boolean) {
+        if (!isAdvancing.compareAndSet(false, true)) return
+        val app = application as SpotifyApp
+        val finishedTrack = currentTrackJson
+        val finishedVid = finishedTrack?.optString("video_id").orEmpty()
+
+        bgExecutor.execute {
+            try {
+                if (finishedTrack != null && finishedVid.isNotEmpty()) {
+                    val sig = if (isAutoEnd) "complete" else "skip"
+                    runCatching { app.db.recordLearningSignal(finishedTrack, sig, "") }
+                }
+
+                var nextTrack: JSONObject? = null
+                var newIndex = -1
+                var queueSnapshot = "[]"
+
+                synchronized(queueLock) {
+                    if (nativeQueueIndex + 1 < nativeQueue.size) {
+                        nativeQueueIndex += 1
+                        newIndex = nativeQueueIndex
+                        nextTrack = nativeQueue[nativeQueueIndex]
+                    } else if (repeatMode == "all" && nativeQueue.isNotEmpty()) {
+                        nativeQueueIndex = 0
+                        newIndex = 0
+                        nextTrack = nativeQueue[0]
+                    }
+                }
+
+                if (nextTrack == null && autoplayEnabled && finishedVid.isNotEmpty()) {
+                    val smart = runCatching { app.ytEngine.getSmartNextTracks(finishedVid, app.db, 20) }
+                        .getOrDefault(JSONArray())
+                    synchronized(queueLock) {
+                        val seen = nativeQueue.map { it.optString("video_id") }.toMutableSet()
+                        if (finishedVid.isNotEmpty()) seen.add(finishedVid)
+                        val added = mutableListOf<JSONObject>()
+                        for (i in 0 until smart.length()) {
+                            val cand = smart.optJSONObject(i) ?: continue
+                            val cvid = cand.optString("video_id")
+                            if (cvid.isNotEmpty() && !seen.contains(cvid)) {
+                                seen.add(cvid)
+                                added.add(cand)
+                            }
+                        }
+                        if (added.isNotEmpty()) {
+                            val startIdx = nativeQueue.size
+                            nativeQueue.addAll(added)
+                            nativeQueueIndex = startIdx
+                            newIndex = startIdx
+                            nextTrack = nativeQueue[startIdx]
+                        }
+                    }
+                }
+
+                val chosen = nextTrack
+                if (chosen == null) {
+                    mainHandler.post {
+                        onTrackEndedCallback?.invoke()
+                        notifyUi()
+                    }
+                    return@execute
+                }
+
+                val nextVid = chosen.optString("video_id")
+                runCatching { app.db.recordPlay(chosen, "radio", finishedVid) }
+                runCatching { app.db.recordLearningSignal(chosen, "play", finishedVid) }
+                runCatching { app.ytEngine.extractStreamInfo(nextVid, audioQuality, false) }
+
+                // Pre-warm the track after next in background
+                val afterNext = synchronized(queueLock) {
+                    queueSnapshot = JSONArray(nativeQueue).toString()
+                    nativeQueue.getOrNull(newIndex + 1)?.optString("video_id").orEmpty()
+                }
+                if (afterNext.isNotEmpty()) {
+                    runCatching { app.ytEngine.extractStreamInfo(afterNext, audioQuality, false) }
+                }
+
+                val streamUrl = "http://127.0.0.1:${app.serverPort}/api/stream/$nextVid?quality=$audioQuality"
+                mainHandler.post {
+                    playStreamInternal(chosen, streamUrl, resetRetry = true)
+                    onAutoAdvancedCallback?.invoke(chosen.toString(), queueSnapshot, newIndex)
+                }
+            } finally {
+                isAdvancing.set(false)
+            }
+        }
+    }
+
+    private fun stepPrevNatively() {
+        val app = application as SpotifyApp
+        var prevTrack: JSONObject? = null
+        var newIndex = -1
+        var queueSnapshot = "[]"
+        synchronized(queueLock) {
+            if (nativeQueueIndex > 0) {
+                nativeQueueIndex -= 1
+                newIndex = nativeQueueIndex
+                prevTrack = nativeQueue[nativeQueueIndex]
+                queueSnapshot = JSONArray(nativeQueue).toString()
+            }
+        }
+        val chosen = prevTrack
+        if (chosen == null) {
+            seekToMs(0L)
+            return
+        }
+        val vid = chosen.optString("video_id")
+        val streamUrl = "http://127.0.0.1:${app.serverPort}/api/stream/$vid?quality=$audioQuality"
+        playStreamInternal(chosen, streamUrl, resetRetry = true)
+        onAutoAdvancedCallback?.invoke(chosen.toString(), queueSnapshot, newIndex)
     }
 
     private fun initEqualizer(sessionId: Int) {
@@ -129,7 +313,27 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
-    fun playStream(videoId: String, title: String, artist: String, album: String, thumbUrl: String, streamUrl: String) {
+    fun playStream(trackJson: JSONObject, streamUrl: String) {
+        playStreamInternal(trackJson, streamUrl, resetRetry = true)
+    }
+
+    private fun playStreamInternal(trackJson: JSONObject, streamUrl: String, resetRetry: Boolean) {
+        val videoId = trackJson.optString("video_id")
+        val title = trackJson.optString("title", "Unknown Track")
+        val artist = trackJson.optString("artist", "Unknown Artist")
+        val album = trackJson.optString("album")
+        val thumbUrl = YouTubeEngine.upgradeThumbUrl(trackJson.optString("thumbnail"))
+
+        currentTrackJson = JSONObject(trackJson.toString()).apply {
+            if (thumbUrl.isNotEmpty()) put("thumbnail", thumbUrl)
+        }
+        if (resetRetry) retryCountForCurrent = 0
+
+        synchronized(queueLock) {
+            val idx = nativeQueue.indexOfFirst { it.optString("video_id") == videoId }
+            if (idx >= 0) nativeQueueIndex = idx
+        }
+
         val metadata = MediaMetadata.Builder()
             .setTitle(title)
             .setArtist(artist)
@@ -149,9 +353,62 @@ class PlaybackService : MediaSessionService() {
         notifyUi()
     }
 
+    fun syncQueue(queueJson: String, currentIndex: Int, repeat: String, autoplay: Boolean, quality: String) {
+        val arr = runCatching { JSONArray(queueJson) }.getOrDefault(JSONArray())
+        synchronized(queueLock) {
+            nativeQueue.clear()
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { nativeQueue.add(it) }
+            }
+            nativeQueueIndex = currentIndex.coerceIn(-1, nativeQueue.size - 1)
+            repeatMode = repeat
+            autoplayEnabled = autoplay
+            audioQuality = quality.ifEmpty { "high" }
+        }
+    }
+
+    fun setPlaybackModes(repeat: String, autoplay: Boolean, quality: String) {
+        repeatMode = repeat
+        autoplayEnabled = autoplay
+        audioQuality = quality.ifEmpty { "high" }
+    }
+
+    fun setSleepOnTrackEnd(enabled: Boolean) {
+        sleepOnTrackEnd = enabled
+    }
+
+    fun getPlaybackSnapshot(): JSONObject {
+        val track = currentTrackJson
+        val hasLoaded = track != null && player.mediaItemCount > 0 && player.playbackState != Player.STATE_IDLE
+        return JSONObject().apply {
+            put("hasLoaded", hasLoaded)
+            put("videoId", track?.optString("video_id").orEmpty())
+            put("isPlaying", player.isPlaying)
+            put("isBuffering", player.playbackState == Player.STATE_BUFFERING)
+            put("posSec", currentPositionMs() / 1000.0)
+            put("durSec", durationMs() / 1000.0)
+            if (track != null) put("track", track)
+            put("queueIndex", nativeQueueIndex)
+        }
+    }
+
     fun togglePlayPause() {
-        if (player.isPlaying) player.pause() else player.play()
+        if (player.isPlaying) {
+            player.pause()
+        } else {
+            if (player.playbackState == Player.STATE_ENDED) {
+                player.seekTo(0L)
+            }
+            player.play()
+        }
         notifyUi()
+    }
+
+    fun pausePlayback() {
+        if (player.isPlaying) {
+            player.pause()
+            notifyUi()
+        }
     }
 
     fun seekToMs(posMs: Long) {
@@ -181,9 +438,30 @@ class PlaybackService : MediaSessionService() {
         )
     }
 
+    fun stopPlaybackAndService() {
+        isAdvancing.set(false)
+        mainHandler.removeCallbacksAndMessages(null)
+        runCatching {
+            player.playWhenReady = false
+            player.pause()
+            player.stop()
+            player.clearMediaItems()
+        }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        stopPlaybackAndService()
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? = mediaSession
 
     override fun onDestroy() {
+        isAdvancing.set(false)
+        mainHandler.removeCallbacksAndMessages(null)
+        runCatching { bgExecutor.shutdownNow() }
         runCatching { equalizer?.release() }
         mediaSession?.run {
             player.release()

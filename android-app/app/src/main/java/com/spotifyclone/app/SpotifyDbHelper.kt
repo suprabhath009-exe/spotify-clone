@@ -26,7 +26,8 @@ class SpotifyDbHelper(context: Context) :
             put("eq_bands", JSONArray(List(10) { 0 }))
             put("playback_speed", 1.0)
             put("compact_library", false)
-            put("country", "US")
+            put("country", "IN")
+            put("language_priority", "telugu_hindi")
         }
 
         private val SIGNAL_WEIGHTS = mapOf(
@@ -245,6 +246,11 @@ class SpotifyDbHelper(context: Context) :
             while (keys.hasNext()) {
                 val k = keys.next()
                 merged.put(k, stored.get(k))
+            }
+            // Migrate untouched legacy default ("US" without language_priority) to India + Telugu/Hindi priority
+            if (!stored.has("language_priority") && stored.optString("country") == "US") {
+                merged.put("country", "IN")
+                merged.put("language_priority", "telugu_hindi")
             }
             return JSONObject().apply {
                 put("display_name", c.getString(c.getColumnIndexOrThrow("display_name")))
@@ -708,6 +714,8 @@ class SpotifyDbHelper(context: Context) :
         val dlIds = JSONArray().apply {
             for (i in 0 until dls.length()) put(dls.getJSONObject(i).optString("video_id"))
         }
+        val recentOne = getRecentHistory(1)
+        val lastPlayed: Any = if (recentOne.length() > 0) recentOne.getJSONObject(0) else JSONObject.NULL
         return JSONObject().apply {
             put("profile", getProfile())
             put("playlists", listPlaylists())
@@ -718,6 +726,7 @@ class SpotifyDbHelper(context: Context) :
             put("saved_playlists", listSavedPlaylists())
             put("downloads", dls)
             put("downloaded_ids", dlIds)
+            put("last_played", lastPlayed)
         }
     }
 
@@ -726,7 +735,11 @@ class SpotifyDbHelper(context: Context) :
         if (vid.isEmpty()) return
         val (tDelta, aDelta) = SIGNAL_WEIGHTS[signalType] ?: (0.5 to 0.3)
         val now = nowSec()
-        val artist = track.optString("artist").split(",").firstOrNull()?.trim().orEmpty()
+        val rawArtists = track.optString("artist")
+            .split(",", "&", "feat.", "ft.")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals("Unknown Artist", true) }
+            .distinct()
         val compInc = if (signalType == "complete") 1 else 0
         val skipInc = if (signalType == "skip") 1 else 0
         val db = writableDatabase
@@ -758,7 +771,9 @@ class SpotifyDbHelper(context: Context) :
             )
         )
 
-        if (artist.isNotEmpty() && artist != "Unknown Artist") {
+        rawArtists.forEachIndexed { idx, artistName ->
+            val factor = if (idx == 0) 1.0 else 0.7
+            val aid = if (idx == 0) track.optString("artist_id") else ""
             db.execSQL(
                 """
                 INSERT INTO artist_affinity (artist, artist_id, score, updated_at)
@@ -768,7 +783,7 @@ class SpotifyDbHelper(context: Context) :
                     artist_id = COALESCE(NULLIF(excluded.artist_id, ''), artist_affinity.artist_id),
                     updated_at = excluded.updated_at
                 """.trimIndent(),
-                arrayOf(artist, track.optString("artist_id"), aDelta, now)
+                arrayOf(artistName, aid, aDelta * factor, now)
             )
         }
 
@@ -790,13 +805,20 @@ class SpotifyDbHelper(context: Context) :
     data class LearningContext(
         val artistScores: Map<String, Double>,
         val trackScores: Map<String, JSONObject>,
-        val recentIds: Set<String>,
-        val transitions: Map<String, Double>
+        val recentIds: List<String>,
+        val transitions: Map<String, Double>,
+        val likedIds: Set<String>,
+        val followedArtists: Set<String>,
+        val historyTrackBoosts: Map<String, Double>,
+        val topAffinitySeeds: List<String>,
+        val recentTracksMeta: List<JSONObject>,
+        val languagePriority: String,
+        val country: String
     )
 
     fun getLearningContext(seedVideoId: String): LearningContext {
         val artistMap = mutableMapOf<String, Double>()
-        readableDatabase.rawQuery("SELECT artist, score FROM artist_affinity ORDER BY score DESC LIMIT 40", null).use { c ->
+        readableDatabase.rawQuery("SELECT artist, score FROM artist_affinity ORDER BY score DESC LIMIT 60", null).use { c ->
             while (c.moveToNext()) artistMap[c.getString(0).lowercase()] = c.getDouble(1)
         }
 
@@ -807,10 +829,83 @@ class SpotifyDbHelper(context: Context) :
             trackMap[obj.optString("video_id")] = obj
         }
 
-        val recent = mutableSetOf<String>()
-        readableDatabase.rawQuery("SELECT video_id FROM play_history ORDER BY played_at DESC LIMIT 12", null).use { c ->
-            while (c.moveToNext()) recent.add(c.getString(0))
+        val likedSet = mutableSetOf<String>()
+        readableDatabase.rawQuery("SELECT video_id, artist FROM liked_tracks", null).use { c ->
+            while (c.moveToNext()) {
+                likedSet.add(c.getString(0))
+                val art = c.getString(1).split(",").firstOrNull()?.trim()?.lowercase().orEmpty()
+                if (art.isNotEmpty()) artistMap[art] = (artistMap[art] ?: 0.0) + 1.5
+            }
         }
+
+        val followedSet = mutableSetOf<String>()
+        readableDatabase.rawQuery("SELECT name FROM followed_artists", null).use { c ->
+            while (c.moveToNext()) {
+                val n = c.getString(0).trim().lowercase()
+                if (n.isNotEmpty()) {
+                    followedSet.add(n)
+                    artistMap[n] = (artistMap[n] ?: 0.0) + 3.0
+                }
+            }
+        }
+
+        val now = nowSec()
+        val recentOrdered = mutableListOf<String>()
+        val recentSeen = mutableSetOf<String>()
+        val recentMeta = mutableListOf<JSONObject>()
+        val historyBoosts = mutableMapOf<String, Double>()
+        val historyArtistBoosts = mutableMapOf<String, Double>()
+
+        readableDatabase.rawQuery(
+            "SELECT video_id, title, artist, played_at FROM play_history ORDER BY played_at DESC LIMIT 150",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                val vid = c.getString(0)
+                val title = c.getString(1)
+                val artist = c.getString(2)
+                val playedAt = c.getDouble(3)
+                val ageHours = ((now - playedAt) / 3600.0).coerceAtLeast(0.0)
+                val decay = Math.exp(-ageHours / 72.0)
+
+                if (recentSeen.add(vid) && recentOrdered.size < 30) {
+                    recentOrdered.add(vid)
+                    if (recentMeta.size < 10) {
+                        recentMeta.add(JSONObject().put("video_id", vid).put("title", title).put("artist", artist))
+                    }
+                }
+                historyBoosts[vid] = (historyBoosts[vid] ?: 0.0) + decay
+                val primArt = artist.split(",").firstOrNull()?.trim()?.lowercase().orEmpty()
+                if (primArt.isNotEmpty() && primArt != "unknown artist") {
+                    historyArtistBoosts[primArt] = (historyArtistBoosts[primArt] ?: 0.0) + decay * 0.9
+                }
+            }
+        }
+        historyArtistBoosts.forEach { (art, boost) ->
+            artistMap[art] = (artistMap[art] ?: 0.0) + minOf(8.0, boost)
+        }
+
+        // Top seed video IDs for multi-seed personalized radio (distinct from current seed)
+        val seedCandidates = mutableListOf<Pair<String, Double>>()
+        historyBoosts.forEach { (vid, hBoost) ->
+            if (vid == seedVideoId) return@forEach
+            val sig = trackMap[vid]
+            val aff = sig?.optDouble("affinity_score", 0.0) ?: 0.0
+            val skips = sig?.optInt("skips", 0) ?: 0
+            val likeBonus = if (likedSet.contains(vid)) 4.0 else 0.0
+            val score = hBoost * 2.5 + aff * 0.5 + likeBonus - skips * 3.0
+            if (score > 0.5) seedCandidates.add(vid to score)
+        }
+        likedSet.forEach { vid ->
+            if (vid != seedVideoId && !historyBoosts.containsKey(vid)) {
+                seedCandidates.add(vid to 3.5)
+            }
+        }
+        val topSeeds = seedCandidates
+            .sortedByDescending { it.second }
+            .map { it.first }
+            .distinct()
+            .take(3)
 
         val transMap = mutableMapOf<String, Double>()
         if (seedVideoId.isNotEmpty()) {
@@ -821,6 +916,23 @@ class SpotifyDbHelper(context: Context) :
                 while (c.moveToNext()) transMap[c.getString(0)] = c.getDouble(1)
             }
         }
-        return LearningContext(artistMap, trackMap, recent, transMap)
+
+        val settings = getProfile().optJSONObject("settings") ?: DEFAULT_SETTINGS
+        val langPriority = settings.optString("language_priority", "telugu_hindi")
+        val country = settings.optString("country", "IN")
+
+        return LearningContext(
+            artistScores = artistMap,
+            trackScores = trackMap,
+            recentIds = recentOrdered,
+            transitions = transMap,
+            likedIds = likedSet,
+            followedArtists = followedSet,
+            historyTrackBoosts = historyBoosts,
+            topAffinitySeeds = topSeeds,
+            recentTracksMeta = recentMeta,
+            languagePriority = langPriority,
+            country = country
+        )
     }
 }

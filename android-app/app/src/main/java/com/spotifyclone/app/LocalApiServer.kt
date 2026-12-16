@@ -1,13 +1,22 @@
 package com.spotifyclone.app
 
 import android.content.Context
+import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import fi.iki.elonen.NanoHTTPD
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.FilterInputStream
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class LocalApiServer(
@@ -18,6 +27,7 @@ class LocalApiServer(
 ) : NanoHTTPD("127.0.0.1", port) {
 
     private val prefetchExecutor = Executors.newFixedThreadPool(3)
+    private val inFlightPrefetch = ConcurrentHashMap.newKeySet<String>()
 
     private fun jsonResp(obj: Any, status: Response.Status = Response.Status.OK): Response {
         return newFixedLengthResponse(status, "application/json; charset=utf-8", obj.toString())
@@ -94,7 +104,7 @@ class LocalApiServer(
 
         // Home, Search, Moods, Charts, Artist, Album, Playlist, Radio, Lyrics
         if (uri == "/api/home" && method == Method.GET) {
-            val country = params["country"] ?: "US"
+            val country = params["country"] ?: "IN"
             return jsonResp(yt.getHome(country, db))
         }
         if (uri == "/api/search/suggestions" && method == Method.GET) {
@@ -115,8 +125,9 @@ class LocalApiServer(
             return jsonResp(JSONObject().put("playlists", yt.getMoodPlaylists(p)))
         }
         if (uri == "/api/charts" && method == Method.GET) {
-            val country = params["country"] ?: "US"
-            return jsonResp(yt.getCharts(country))
+            val country = params["country"] ?: "IN"
+            val langPriority = db.getProfile().optJSONObject("settings")?.optString("language_priority", "telugu_hindi") ?: "telugu_hindi"
+            return jsonResp(yt.getCharts(country, langPriority))
         }
         if (uri.startsWith("/api/artist/") && method == Method.GET) {
             val id = uri.removePrefix("/api/artist/")
@@ -146,8 +157,17 @@ class LocalApiServer(
         if (uri.startsWith("/api/prefetch/") && method == Method.POST) {
             val vid = uri.removePrefix("/api/prefetch/")
             val quality = params["quality"] ?: "high"
-            prefetchExecutor.submit {
-                runCatching { yt.extractStreamInfo(vid, quality, false) }
+            val key = "$vid:$quality"
+            if (inFlightPrefetch.add(key)) {
+                prefetchExecutor.submit {
+                    try {
+                        yt.extractStreamInfo(vid, quality, false)
+                        prewarmMediaCache(vid, quality)
+                    } catch (_: Throwable) {
+                    } finally {
+                        inFlightPrefetch.remove(key)
+                    }
+                }
             }
             return jsonResp(JSONObject().put("ok", true).put("video_id", vid))
         }
@@ -307,7 +327,18 @@ class LocalApiServer(
         val status = if (upstream.code == 206) Response.Status.PARTIAL_CONTENT else Response.Status.OK
         val contentType = upstream.header("Content-Type") ?: resolved.mimeType
         val contentLength = upstream.header("Content-Length")?.toLongOrNull() ?: -1L
-        val stream = upstream.body?.byteStream()
+        val rawStream = upstream.body?.byteStream()
+        val stream: InputStream? = if (rawStream != null) {
+            object : FilterInputStream(rawStream) {
+                override fun close() {
+                    runCatching { super.close() }
+                    runCatching { upstream.close() }
+                }
+            }
+        } else {
+            upstream.close()
+            null
+        }
 
         val resp = if (contentLength > 0 && stream != null) {
             newFixedLengthResponse(status, contentType, stream, contentLength)
@@ -317,6 +348,35 @@ class LocalApiServer(
         resp.addHeader("Accept-Ranges", "bytes")
         upstream.header("Content-Range")?.let { resp.addHeader("Content-Range", it) }
         return resp
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun prewarmMediaCache(videoId: String, quality: String) {
+        val app = context.applicationContext as? SpotifyApp ?: return
+        if (db.getDownload(videoId) != null) return
+        val localUrl = "http://127.0.0.1:${app.serverPort}/api/stream/$videoId?quality=$quality"
+        val httpFactory = OkHttpDataSource.Factory(yt.httpClient)
+        val upstreamFactory = DefaultDataSource.Factory(context, httpFactory)
+        val cacheDs = CacheDataSource.Factory()
+            .setCache(app.mediaCache)
+            .setUpstreamDataSourceFactory(upstreamFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+            .createDataSource()
+        val spec = DataSpec.Builder()
+            .setUri(Uri.parse(localUrl))
+            .setPosition(0L)
+            .setLength(262_144L)
+            .build()
+        val buf = ByteArray(16 * 1024)
+        try {
+            cacheDs.open(spec)
+            while (true) {
+                val read = cacheDs.read(buf, 0, buf.size)
+                if (read == -1) break
+            }
+        } finally {
+            runCatching { cacheDs.close() }
+        }
     }
 
     private fun serveFileWithRange(file: File, mime: String, rangeHeader: String?): Response {

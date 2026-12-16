@@ -27,8 +27,21 @@ export function showToast(msg, type = "info") {
   }, 3200);
 }
 
+export function upgradeThumb(url) {
+  if (!url) return "";
+  let u = String(url).trim();
+  if (u.startsWith("//")) u = "https:" + u;
+  if (u.includes("googleusercontent.com") || u.includes("ggpht.com")) {
+    u = u.replace(/=w\d+-h\d+/g, "=w720-h720").replace(/=s\d+(?=[-&?]|$)/g, "=s720");
+  } else if (u.includes("i.ytimg.com/vi/") || u.includes("img.youtube.com/vi/")) {
+    u = u.replace(/\/(default|mqdefault|hqdefault)\.(jpg|webp)$/i, "/sddefault.jpg");
+  }
+  return u;
+}
+
 export function setAmbientColorFromImage(url) {
-  if (!url) {
+  const hdUrl = upgradeThumb(url);
+  if (!hdUrl) {
     document.documentElement.style.setProperty("--ambient-rgb", "30, 70, 120");
     return;
   }
@@ -55,7 +68,7 @@ export function setAmbientColorFromImage(url) {
       document.documentElement.style.setProperty("--ambient-rgb", `${r}, ${g}, ${b}`);
     } catch (_) {}
   };
-  img.src = url;
+  img.src = hdUrl;
 }
 
 function getGreeting() {
@@ -77,11 +90,12 @@ function heartIcon(liked) {
 }
 
 export function renderMediaCard(item) {
+  const thumb = upgradeThumb(item.thumbnail || "");
   if (item.kind === "artist") {
     return `
       <div class="media-card" data-open-artist="${esc(item.artist_id)}" data-ctx-type="artist" data-ctx-json="${esc(JSON.stringify(item))}">
         <div class="media-card-art round">
-          <img src="${esc(item.thumbnail || "")}" alt="${esc(item.name)}" loading="lazy" />
+          <img src="${esc(thumb)}" alt="${esc(item.name)}" loading="lazy" />
           <button class="card-play-fab" data-play-artist="${esc(item.artist_id)}" title="Play Artist">${playIconSvg(20)}</button>
         </div>
         <div class="media-card-title">${esc(item.name)}</div>
@@ -93,7 +107,7 @@ export function renderMediaCard(item) {
     return `
       <div class="media-card" data-open-album="${esc(item.album_id)}" data-ctx-type="album" data-ctx-json="${esc(JSON.stringify(item))}">
         <div class="media-card-art">
-          <img src="${esc(item.thumbnail || "")}" alt="${esc(item.title)}" loading="lazy" />
+          <img src="${esc(thumb)}" alt="${esc(item.title)}" loading="lazy" />
           <button class="card-play-fab" data-play-album="${esc(item.album_id)}" title="Play Album">${playIconSvg(20)}</button>
         </div>
         <div class="media-card-title">${esc(item.title)}</div>
@@ -105,7 +119,7 @@ export function renderMediaCard(item) {
     return `
       <div class="media-card" data-open-ytpl="${esc(item.browse_id)}">
         <div class="media-card-art">
-          <img src="${esc(item.thumbnail || "")}" alt="${esc(item.title)}" loading="lazy" />
+          <img src="${esc(thumb)}" alt="${esc(item.title)}" loading="lazy" />
           <button class="card-play-fab" data-play-ytpl="${esc(item.browse_id)}" title="Play Playlist">${playIconSvg(20)}</button>
         </div>
         <div class="media-card-title">${esc(item.title)}</div>
@@ -117,7 +131,7 @@ export function renderMediaCard(item) {
   return `
     <div class="media-card track-card" data-play-single="${esc(JSON.stringify(item))}" data-ctx-type="track" data-ctx-json="${esc(JSON.stringify(item))}">
       <div class="media-card-art">
-        <img src="${esc(item.thumbnail || "")}" alt="${esc(item.title)}" loading="lazy" />
+        <img src="${esc(thumb)}" alt="${esc(item.title)}" loading="lazy" />
         <button class="card-play-fab" title="Play">${playIconSvg(20)}</button>
       </div>
       <div class="media-card-title">${esc(item.title)}</div>
@@ -165,7 +179,7 @@ export function renderTrackTable(tracks, {
           </td>
           <td>
             <div class="track-main-cell">
-              <img class="track-thumb" src="${esc(t.thumbnail || "")}" alt="" loading="lazy" />
+              <img class="track-thumb" src="${esc(upgradeThumb(t.thumbnail || ""))}" alt="" loading="lazy" />
               <div class="track-title-col">
                 <div class="row-title">${esc(t.title)}</div>
                 <div class="row-sub">
@@ -250,16 +264,20 @@ async function renderHomeView(root) {
   `;
 
   try {
-    const country = state.profile.settings?.country || "US";
+    const country = state.profile.settings?.country || "IN";
+    const quality = state.profile.settings?.audio_quality || "high";
     const data = await api.getHome(country);
 
     if (data.quick_picks?.[0]?.thumbnail) {
       setAmbientColorFromImage(data.quick_picks[0].thumbnail);
     }
+    (data.quick_picks || []).slice(0, 2).forEach((qp) => {
+      if (qp?.video_id) api.prefetchTrack(qp.video_id, quality).catch(() => {});
+    });
 
     const quickItems = [
       { type: "liked", title: "Liked Songs", thumb: "", tracks: state.likedTracks },
-      ...data.quick_picks.slice(0, 5).map((t) => ({ type: "track", title: t.title, thumb: t.thumbnail, track: t })),
+      ...data.quick_picks.slice(0, 5).map((t) => ({ type: "track", title: t.title, thumb: upgradeThumb(t.thumbnail), track: t })),
     ];
 
     const quickHtml = quickItems
@@ -483,7 +501,7 @@ async function renderSearchView(root, params = {}) {
           <h2 class="section-title" style="margin-bottom:12px;">Top result</h2>
           <div class="top-result-card" ${actionAttr}>
             <div>
-              <img class="${isArtist ? "round" : ""}" src="${esc(top.thumbnail || "")}" alt="" />
+              <img class="${isArtist ? "round" : ""}" src="${esc(upgradeThumb(top.thumbnail || ""))}" alt="" />
               <div class="top-result-title">${esc(top.title || top.name)}</div>
               <div style="color:var(--text-subdued); margin-bottom:10px;">${esc(top.artist || top.author || "")}</div>
             </div>
@@ -543,7 +561,7 @@ async function renderUserPlaylistView(root, playlistId) {
         <div class="entity-cover">
           ${
             pl.cover_url
-              ? `<img src="${esc(pl.cover_url)}" alt="${esc(pl.title)}" />`
+              ? `<img src="${esc(upgradeThumb(pl.cover_url))}" alt="${esc(pl.title)}" />`
               : `<svg viewBox="0 0 24 24" width="64" height="64" color="#727272"><path fill="currentColor" d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>`
           }
         </div>
@@ -597,7 +615,7 @@ async function renderUserPlaylistView(root, playlistId) {
                 .map(
                   (t) => `
                   <div class="queue-item" style="background:rgba(255,255,255,0.03);padding:8px 12px;">
-                    <img src="${esc(t.thumbnail)}" alt="" />
+                    <img src="${esc(upgradeThumb(t.thumbnail))}" alt="" />
                     <div class="queue-item-meta" data-play-single="${esc(JSON.stringify(t))}">
                       <div class="queue-item-title">${esc(t.title)}</div>
                       <div class="queue-item-sub">${esc(t.artist)}</div>
@@ -654,7 +672,7 @@ async function renderYtPlaylistView(root, browseId) {
 
     root.innerHTML = `
       <div class="entity-hero">
-        <div class="entity-cover"><img src="${esc(pl.thumbnail)}" alt="" /></div>
+        <div class="entity-cover"><img src="${esc(upgradeThumb(pl.thumbnail))}" alt="" /></div>
         <div class="entity-meta">
           <div class="entity-type-label">YouTube Music Playlist</div>
           <h1 class="entity-title">${esc(pl.title)}</h1>
@@ -694,7 +712,7 @@ async function renderAlbumView(root, albumId) {
 
     root.innerHTML = `
       <div class="entity-hero">
-        <div class="entity-cover"><img src="${esc(alb.thumbnail)}" alt="" /></div>
+        <div class="entity-cover"><img src="${esc(upgradeThumb(alb.thumbnail))}" alt="" /></div>
         <div class="entity-meta">
           <div class="entity-type-label">${esc(alb.type || "Album")}</div>
           <h1 class="entity-title">${esc(alb.title)}</h1>
@@ -735,7 +753,7 @@ async function renderArtistView(root, artistId) {
 
     root.innerHTML = `
       <div class="entity-hero">
-        <div class="entity-cover round"><img src="${esc(art.thumbnail)}" alt="" /></div>
+        <div class="entity-cover round"><img src="${esc(upgradeThumb(art.thumbnail))}" alt="" /></div>
         <div class="entity-meta">
           <div class="entity-type-label"><span class="verified-badge">✔ Verified Artist</span></div>
           <h1 class="entity-title">${esc(art.name)}</h1>
@@ -797,7 +815,7 @@ async function renderMoodView(root, params) {
 }
 
 async function renderChartsView(root, params) {
-  const country = params.country || state.profile.settings?.country || "US";
+  const country = params.country || state.profile.settings?.country || "IN";
   root.innerHTML = `<h1 class="greeting-title">Top Charts</h1><div class="skeleton" style="height:360px;"></div>`;
   try {
     const data = await api.getCharts(country);
@@ -951,7 +969,7 @@ export function renderRightPanel() {
       ${
         cur
           ? `<div class="queue-item" style="background:rgba(29,185,84,0.12);">
-              <img src="${esc(cur.thumbnail)}" alt="" />
+              <img src="${esc(upgradeThumb(cur.thumbnail))}" alt="" />
               <div class="queue-item-meta">
                 <div class="queue-item-title" style="color:var(--spotify-green-bright);">${esc(cur.title)}</div>
                 <div class="queue-item-sub">${esc(cur.artist)}</div>
@@ -966,7 +984,7 @@ export function renderRightPanel() {
                .map(
                  (t, i) => `
                <div class="queue-item" data-play-user-q="${i}">
-                 <img src="${esc(t.thumbnail)}" alt="" />
+                 <img src="${esc(upgradeThumb(t.thumbnail))}" alt="" />
                  <div class="queue-item-meta">
                    <div class="queue-item-title">${esc(t.title)}</div>
                    <div class="queue-item-sub">${esc(t.artist)}</div>
@@ -985,7 +1003,7 @@ export function renderRightPanel() {
               .map(
                 (t, i) => `
             <div class="queue-item" data-jump-ctx="${state.contextIndex + 1 + i}">
-              <img src="${esc(t.thumbnail)}" alt="" />
+              <img src="${esc(upgradeThumb(t.thumbnail))}" alt="" />
               <div class="queue-item-meta">
                 <div class="queue-item-title">${esc(t.title)}</div>
                 <div class="queue-item-sub">${esc(t.artist)}</div>
@@ -1075,7 +1093,7 @@ export function renderRightPanel() {
       ${
         state.videoMode
           ? `<video id="np-video-player" src="/api/stream/${esc(t.video_id)}?video=true" autoplay muted playsinline controls style="width:100%;height:100%;object-fit:contain;background:#000;"></video>`
-          : `<img src="${esc(t.thumbnail)}" alt="${esc(t.title)}" />`
+          : `<img src="${esc(upgradeThumb(t.thumbnail))}" alt="${esc(t.title)}" />`
       }
     </div>
     <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
@@ -1209,7 +1227,7 @@ export function renderLibrarySidebar() {
       } else if (it.kind === "downloads") {
         thumbHtml = `<div class="lib-thumb downloads-grad">⬇</div>`;
       } else if (it.thumb) {
-        thumbHtml = `<div class="lib-thumb ${it.round ? "round" : ""}"><img src="${esc(it.thumb)}" alt="" loading="lazy" /></div>`;
+        thumbHtml = `<div class="lib-thumb ${it.round ? "round" : ""}"><img src="${esc(upgradeThumb(it.thumb))}" alt="" loading="lazy" /></div>`;
       } else {
         thumbHtml = `<div class="lib-thumb">♪</div>`;
       }

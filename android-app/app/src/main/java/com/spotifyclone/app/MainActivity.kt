@@ -62,6 +62,13 @@ class MainActivity : AppCompatActivity() {
         PlaybackService.onTrackEndedCallback = {
             mainHandler.post { evalJs("window.__onAndroidTrackEnded && window.__onAndroidTrackEnded()") }
         }
+        PlaybackService.onAutoAdvancedCallback = { trackJson, queueJson, newIndex ->
+            val tQuoted = JSONObject.quote(trackJson)
+            val qQuoted = JSONObject.quote(queueJson)
+            mainHandler.post {
+                evalJs("window.__onAndroidAutoAdvanced && window.__onAndroidAutoAdvanced($tQuoted, $qQuoted, $newIndex)")
+            }
+        }
         PlaybackService.onStateChangedCallback = { isPlaying, isBuffering, posMs, durMs ->
             mainHandler.post {
                 evalJs("window.__onAndroidPlayback && window.__onAndroidPlayback($isPlaying, $isBuffering, ${posMs / 1000.0}, ${durMs / 1000.0})")
@@ -97,7 +104,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
 
         val app = application as SpotifyApp
-        webView.loadUrl("http://127.0.0.1:${app.serverPort}/?v=102")
+        webView.loadUrl("http://127.0.0.1:${app.serverPort}/?v=103")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -120,7 +127,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(progressTicker)
+        PlaybackService.onTrackEndedCallback = null
+        PlaybackService.onAutoAdvancedCallback = null
+        PlaybackService.onStateChangedCallback = null
+        PlaybackService.onExternalNextPrevCallback = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
+        if (isFinishing && !isChangingConfigurations) {
+            PlaybackService.instance?.stopPlaybackAndService()
+        }
         super.onDestroy()
     }
 
@@ -131,20 +145,38 @@ class MainActivity : AppCompatActivity() {
             val fullUrl = if (streamUrl.startsWith("http")) streamUrl else "http://127.0.0.1:${app.serverPort}$streamUrl"
             val obj = JSONObject(trackJson)
             mainHandler.post {
-                PlaybackService.instance?.playStream(
-                    videoId = obj.optString("video_id"),
-                    title = obj.optString("title", "Unknown Track"),
-                    artist = obj.optString("artist", "Unknown Artist"),
-                    album = obj.optString("album"),
-                    thumbUrl = obj.optString("thumbnail"),
-                    streamUrl = fullUrl
-                )
+                PlaybackService.instance?.playStream(obj, fullUrl)
             }
+        }
+
+        @JavascriptInterface
+        fun syncQueue(queueJson: String, currentIndex: Int, repeatMode: String, autoplay: Boolean, quality: String) {
+            PlaybackService.instance?.syncQueue(queueJson, currentIndex, repeatMode, autoplay, quality)
+        }
+
+        @JavascriptInterface
+        fun setPlaybackModes(repeatMode: String, autoplay: Boolean, quality: String) {
+            PlaybackService.instance?.setPlaybackModes(repeatMode, autoplay, quality)
+        }
+
+        @JavascriptInterface
+        fun setSleepOnTrackEnd(enabled: Boolean) {
+            PlaybackService.instance?.setSleepOnTrackEnd(enabled)
+        }
+
+        @JavascriptInterface
+        fun getPlaybackState(): String {
+            return PlaybackService.instance?.getPlaybackSnapshot()?.toString() ?: "{}"
         }
 
         @JavascriptInterface
         fun togglePlayPause() {
             mainHandler.post { PlaybackService.instance?.togglePlayPause() }
+        }
+
+        @JavascriptInterface
+        fun pausePlayback() {
+            mainHandler.post { PlaybackService.instance?.pausePlayback() }
         }
 
         @JavascriptInterface

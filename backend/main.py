@@ -129,10 +129,12 @@ async def health():
 
 
 @app.get("/api/home")
-async def api_home(country: str = Query("US")):
+async def api_home(country: str = Query("IN")):
     recent = db.get_recent_history(5)
+    seed_vid = recent[0]["video_id"] if recent else ""
+    ctx = db.get_learning_context(seed_vid)
     try:
-        data = await asyncio.to_thread(yt.get_home_feed, country, recent)
+        data = await asyncio.to_thread(yt.get_home_feed, country, recent, ctx)
         data["recently_played"] = db.get_recent_history(12)
         return data
     except Exception as exc:
@@ -174,9 +176,10 @@ async def api_mood_playlists(params: str = Query(...)):
 
 
 @app.get("/api/charts")
-async def api_charts(country: str = Query("US")):
+async def api_charts(country: str = Query("IN")):
+    lang_priority = db.get_profile().get("settings", {}).get("language_priority", "telugu_hindi")
     try:
-        return await asyncio.to_thread(yt.get_charts, country)
+        return await asyncio.to_thread(yt.get_charts, country, lang_priority)
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
