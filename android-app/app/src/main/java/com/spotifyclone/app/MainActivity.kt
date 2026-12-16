@@ -87,7 +87,7 @@ class MainActivity : AppCompatActivity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
-            settings.cacheMode = WebSettings.LOAD_NO_CACHE
+            settings.cacheMode = WebSettings.LOAD_DEFAULT
             settings.useWideViewPort = false
             settings.loadWithOverviewMode = false
             settings.setSupportZoom(false)
@@ -104,7 +104,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
 
         val app = application as SpotifyApp
-        webView.loadUrl("http://127.0.0.1:${app.serverPort}/?v=103")
+        webView.loadUrl("http://127.0.0.1:${app.serverPort}/?v=104")
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {

@@ -347,6 +347,12 @@ function updatePlayerBar() {
 
   if (t) {
     const hdThumb = upgradeThumb(t.thumbnail || "");
+    if (thumb.dataset.lastVid !== t.video_id) {
+      thumb.dataset.lastVid = t.video_id;
+      delete thumb.dataset.thumbStage;
+      thumb.removeAttribute("src");
+    }
+    thumb.dataset.vid = t.video_id || "";
     thumb.src = hdThumb;
     thumb.classList.toggle("hidden", !hdThumb);
     placeholder.classList.toggle("hidden", !!hdThumb);
@@ -363,13 +369,19 @@ function updatePlayerBar() {
     document.title = state.isPlaying ? `${t.title} • ${t.artist}` : "Spotify — Web Player";
 
     // Fullscreen & Mini player sync
-    document.getElementById("fs-art").src = hdThumb;
+    const fsArt = document.getElementById("fs-art");
+    delete fsArt.dataset.thumbStage;
+    fsArt.dataset.vid = t.video_id || "";
+    fsArt.src = hdThumb;
     document.getElementById("fs-bg").style.backgroundImage = hdThumb ? `url('${hdThumb}')` : "none";
     document.getElementById("fs-title").textContent = t.title;
     document.getElementById("fs-artist").textContent = t.artist;
     document.getElementById("fs-context-label").textContent = `PLAYING FROM ${(state.contextMeta.label || "YOUTUBE MUSIC").toUpperCase()}`;
 
-    document.getElementById("mini-art").src = hdThumb;
+    const miniArt = document.getElementById("mini-art");
+    delete miniArt.dataset.thumbStage;
+    miniArt.dataset.vid = t.video_id || "";
+    miniArt.src = hdThumb;
     document.getElementById("mini-title").textContent = t.title;
     document.getElementById("mini-artist").textContent = t.artist;
   }
@@ -1588,16 +1600,27 @@ function bindGlobalEvents() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") savePlaybackSnapshot(true);
   });
-  // Graceful fallback for YouTube image resolutions (sddefault -> hqdefault)
+  // Bulletproof thumbnail fallback: direct CDN -> local /api/img proxy (with 429/res fallback & disk cache) -> ytimg -> SVG placeholder
+  const FALLBACK_ART_SVG =
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'%3E%3Crect width='120' height='120' fill='%23282828'/%3E%3Cpath fill='%23727272' d='M52 34v36.5a11 11 0 1 0 7 10.2V48h17V34H52z'/%3E%3C/svg%3E";
   document.addEventListener(
     "error",
     (e) => {
       const img = e.target;
       if (!img || img.tagName !== "IMG") return;
       const src = img.getAttribute("src") || "";
-      if (src.includes("ytimg.com/vi/") && src.includes("/sddefault.jpg") && !img.dataset.thumbFallback) {
-        img.dataset.thumbFallback = "1";
-        img.src = src.replace("/sddefault.jpg", "/hqdefault.jpg");
+      if (!src || src.startsWith("data:")) return;
+      const vid = img.dataset.vid || "";
+      const stage = img.dataset.thumbStage || "";
+      if (!stage && src.startsWith("http")) {
+        img.dataset.thumbStage = "proxy";
+        img.src = `/api/img?u=${encodeURIComponent(src)}&vid=${encodeURIComponent(vid)}`;
+      } else if (stage === "proxy" && vid) {
+        img.dataset.thumbStage = "ytimg";
+        img.src = `https://i.ytimg.com/vi/${encodeURIComponent(vid)}/hqdefault.jpg`;
+      } else if (stage !== "done") {
+        img.dataset.thumbStage = "done";
+        img.src = FALLBACK_ART_SVG;
       }
     },
     true

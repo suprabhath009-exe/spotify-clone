@@ -32,9 +32,9 @@ export function upgradeThumb(url) {
   let u = String(url).trim();
   if (u.startsWith("//")) u = "https:" + u;
   if (u.includes("googleusercontent.com") || u.includes("ggpht.com")) {
-    u = u.replace(/=w\d+-h\d+/g, "=w720-h720").replace(/=s\d+(?=[-&?]|$)/g, "=s720");
+    u = u.replace(/=w\d+-h\d+/g, "=w544-h544").replace(/=s\d+(?=[-&?]|$)/g, "=s544");
   } else if (u.includes("i.ytimg.com/vi/") || u.includes("img.youtube.com/vi/")) {
-    u = u.replace(/\/(default|mqdefault|hqdefault)\.(jpg|webp)$/i, "/sddefault.jpg");
+    u = u.replace(/\/(default|mqdefault)\.(jpg|webp)$/i, "/hqdefault.jpg");
   }
   return u;
 }
@@ -46,7 +46,6 @@ export function setAmbientColorFromImage(url) {
     return;
   }
   const img = new Image();
-  img.crossOrigin = "anonymous";
   img.onload = () => {
     try {
       const c = document.createElement("canvas");
@@ -68,7 +67,7 @@ export function setAmbientColorFromImage(url) {
       document.documentElement.style.setProperty("--ambient-rgb", `${r}, ${g}, ${b}`);
     } catch (_) {}
   };
-  img.src = hdUrl;
+  img.src = `/api/img?u=${encodeURIComponent(hdUrl)}`;
 }
 
 function getGreeting() {
@@ -131,7 +130,7 @@ export function renderMediaCard(item) {
   return `
     <div class="media-card track-card" data-play-single="${esc(JSON.stringify(item))}" data-ctx-type="track" data-ctx-json="${esc(JSON.stringify(item))}">
       <div class="media-card-art">
-        <img src="${esc(thumb)}" alt="${esc(item.title)}" loading="lazy" />
+        <img src="${esc(thumb)}" data-vid="${esc(item.video_id || "")}" alt="${esc(item.title)}" loading="lazy" />
         <button class="card-play-fab" title="Play">${playIconSvg(20)}</button>
       </div>
       <div class="media-card-title">${esc(item.title)}</div>
@@ -179,7 +178,7 @@ export function renderTrackTable(tracks, {
           </td>
           <td>
             <div class="track-main-cell">
-              <img class="track-thumb" src="${esc(upgradeThumb(t.thumbnail || ""))}" alt="" loading="lazy" />
+              <img class="track-thumb" src="${esc(upgradeThumb(t.thumbnail || ""))}" data-vid="${esc(t.video_id || "")}" alt="" loading="lazy" />
               <div class="track-title-col">
                 <div class="row-title">${esc(t.title)}</div>
                 <div class="row-sub">
@@ -293,7 +292,7 @@ async function renderHomeView(root) {
         }
         return `
           <div class="quick-card" data-play-single="${esc(JSON.stringify(q.track))}">
-            <img src="${esc(q.thumb)}" alt="" />
+            <img src="${esc(q.thumb)}" data-vid="${esc(q.track?.video_id || "")}" alt="" />
             <div class="quick-card-title">${esc(q.title)}</div>
             <button class="quick-play-fab">${playIconSvg(16)}</button>
           </div>
@@ -501,7 +500,7 @@ async function renderSearchView(root, params = {}) {
           <h2 class="section-title" style="margin-bottom:12px;">Top result</h2>
           <div class="top-result-card" ${actionAttr}>
             <div>
-              <img class="${isArtist ? "round" : ""}" src="${esc(upgradeThumb(top.thumbnail || ""))}" alt="" />
+              <img class="${isArtist ? "round" : ""}" src="${esc(upgradeThumb(top.thumbnail || ""))}" data-vid="${esc(top.video_id || "")}" alt="" />
               <div class="top-result-title">${esc(top.title || top.name)}</div>
               <div style="color:var(--text-subdued); margin-bottom:10px;">${esc(top.artist || top.author || "")}</div>
             </div>

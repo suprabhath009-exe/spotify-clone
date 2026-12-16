@@ -58,8 +58,8 @@ def _upgrade_thumb_url(url: str) -> str:
     if u.startswith("//"):
         u = "https:" + u
     if "googleusercontent.com" in u or "ggpht.com" in u:
-        u = _GOOGLE_WH_RE.sub("=w720-h720", u)
-        u = _GOOGLE_S_RE.sub("=s720", u)
+        u = _GOOGLE_WH_RE.sub("=w544-h544", u)
+        u = _GOOGLE_S_RE.sub("=s544", u)
     elif "i.ytimg.com/vi/" in u or "img.youtube.com/vi/" in u:
         u = _YTIMG_LOW_RE.sub("/hqdefault.jpg", u)
     return u

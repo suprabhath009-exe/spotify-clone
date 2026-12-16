@@ -1,6 +1,7 @@
 import asyncio
 import mimetypes
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -233,6 +234,46 @@ async def api_prefetch(video_id: str, quality: str = Query("high")):
 @app.get("/api/lyrics/{video_id}")
 async def api_lyrics(video_id: str, title: str = Query(""), artist: str = Query("")):
     return await asyncio.to_thread(yt.get_track_lyrics, video_id, title, artist)
+
+
+@app.get("/api/img")
+async def api_image_proxy(u: str = Query(""), vid: str = Query("")):
+    candidates: List[str] = []
+    if u.startswith("http"):
+        u544 = yt._upgrade_thumb_url(u)
+        if u544:
+            candidates.append(u544)
+        if u != u544:
+            candidates.append(u)
+        if "googleusercontent.com" in u or "ggpht.com" in u:
+            candidates.append(re.sub(r"=s\d+(?=[-&?]|$)", "=s226", re.sub(r"=w\d+-h\d+", "=w226-h226", u)))
+            candidates.append(re.sub(r"=s\d+(?=[-&?]|$)", "=s120", re.sub(r"=w\d+-h\d+", "=w120-h120", u)))
+        if "ytimg.com/vi/" in u:
+            candidates.append(re.sub(r"/(maxresdefault|sddefault)\.(jpg|webp)", "/hqdefault.jpg", u, flags=re.IGNORECASE))
+    if vid:
+        candidates.append(f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg")
+
+    assert _http_client is not None
+    seen = set()
+    for cand in candidates:
+        if not cand or cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            resp = await _http_client.get(
+                cand,
+                headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0.0.0 Mobile Safari/537.36"},
+            )
+            ctype = resp.headers.get("content-type", "")
+            if resp.status_code == 200 and ctype.startswith("image/") and len(resp.content) > 100:
+                return StreamingResponse(
+                    iter([resp.content]),
+                    media_type=ctype,
+                    headers={"Cache-Control": "public, max-age=604800", "Access-Control-Allow-Origin": "*"},
+                )
+        except Exception:
+            continue
+    raise HTTPException(status_code=404, detail="Image not found")
 
 
 # -------------------- Audio & Video Stream Proxy --------------------

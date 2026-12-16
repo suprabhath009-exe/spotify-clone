@@ -12,10 +12,12 @@ import fi.iki.elonen.NanoHTTPD
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FilterInputStream
 import java.io.InputStream
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
@@ -28,6 +30,7 @@ class LocalApiServer(
 
     private val prefetchExecutor = Executors.newFixedThreadPool(3)
     private val inFlightPrefetch = ConcurrentHashMap.newKeySet<String>()
+    private val imgCacheDir = File(context.cacheDir, "img_cache").apply { mkdirs() }
 
     private fun jsonResp(obj: Any, status: Response.Status = Response.Status.OK): Response {
         return newFixedLengthResponse(status, "application/json; charset=utf-8", obj.toString())
@@ -178,6 +181,13 @@ class LocalApiServer(
             val prev = body.optString("prev_video_id")
             db.recordLearningSignal(track, sig, prev)
             return jsonResp(JSONObject().put("ok", true))
+        }
+
+        // Image proxy & disk cache (prevents 429 rate-limits and provides automatic fallbacks)
+        if (uri == "/api/img" && method == Method.GET) {
+            val rawUrl = params["u"].orEmpty()
+            val vid = params["vid"].orEmpty()
+            return handleImageProxy(rawUrl, vid)
         }
 
         // Stream proxy (supports offline downloads + HTTP 206 Range requests)
@@ -397,5 +407,67 @@ class LocalApiServer(
             addHeader("Accept-Ranges", "bytes")
             addHeader("Content-Range", "bytes $start-$clampedEnd/$len")
         }
+    }
+
+    private fun sha256Hex(input: String): String {
+        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray())
+        return bytes.joinToString("") { "%02x".format(it) }.take(32)
+    }
+
+    private fun handleImageProxy(rawUrl: String, videoId: String): Response {
+        val candidates = mutableListOf<String>()
+        if (rawUrl.startsWith("http")) {
+            val u544 = YouTubeEngine.upgradeThumbUrl(rawUrl)
+            if (u544.isNotEmpty()) candidates.add(u544)
+            if (rawUrl != u544) candidates.add(rawUrl)
+            if (rawUrl.contains("googleusercontent.com") || rawUrl.contains("ggpht.com")) {
+                candidates.add(rawUrl.replace(Regex("=w\\d+-h\\d+"), "=w226-h226").replace(Regex("=s\\d+(?=[-&?]|$)"), "=s226"))
+                candidates.add(rawUrl.replace(Regex("=w\\d+-h\\d+"), "=w120-h120").replace(Regex("=s\\d+(?=[-&?]|$)"), "=s120"))
+            }
+            if (rawUrl.contains("ytimg.com/vi/")) {
+                candidates.add(rawUrl.replace(Regex("/(maxresdefault|sddefault)\\.(jpg|webp)", RegexOption.IGNORE_CASE), "/hqdefault.jpg"))
+            }
+        }
+        if (videoId.isNotEmpty()) {
+            candidates.add("https://i.ytimg.com/vi/$videoId/hqdefault.jpg")
+        }
+
+        val uniqueCandidates = candidates.distinct()
+        if (uniqueCandidates.isEmpty()) {
+            return errorResp("No image URL", Response.Status.NOT_FOUND)
+        }
+
+        val cacheKey = sha256Hex(uniqueCandidates.first() + "|" + videoId)
+        val cachedFile = File(imgCacheDir, cacheKey)
+        if (cachedFile.exists() && cachedFile.length() > 100) {
+            val bytes = cachedFile.readBytes()
+            return newFixedLengthResponse(Response.Status.OK, "image/jpeg", ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
+                addHeader("Cache-Control", "public, max-age=604800")
+                addHeader("Access-Control-Allow-Origin", "*")
+            }
+        }
+
+        for (cand in uniqueCandidates) {
+            runCatching {
+                val req = Request.Builder()
+                    .url(cand)
+                    .header("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+                    .build()
+                yt.httpClient.newCall(req).execute().use { resp ->
+                    val ctype = resp.header("Content-Type").orEmpty()
+                    if (resp.isSuccessful && ctype.startsWith("image/")) {
+                        val bytes = resp.body?.bytes()
+                        if (bytes != null && bytes.size > 100) {
+                            runCatching { cachedFile.writeBytes(bytes) }
+                            return newFixedLengthResponse(Response.Status.OK, ctype, ByteArrayInputStream(bytes), bytes.size.toLong()).apply {
+                                addHeader("Cache-Control", "public, max-age=604800")
+                                addHeader("Access-Control-Allow-Origin", "*")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return errorResp("Image fetch failed", Response.Status.NOT_FOUND)
     }
 }

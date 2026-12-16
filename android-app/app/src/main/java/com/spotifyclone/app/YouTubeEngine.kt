@@ -40,8 +40,8 @@ class YouTubeEngine {
             var u = url.trim()
             if (u.startsWith("//")) u = "https:$u"
             if (u.contains("googleusercontent.com") || u.contains("ggpht.com")) {
-                u = GOOGLE_WH_REGEX.replace(u, "=w720-h720")
-                u = GOOGLE_S_REGEX.replace(u, "=s720")
+                u = GOOGLE_WH_REGEX.replace(u, "=w544-h544")
+                u = GOOGLE_S_REGEX.replace(u, "=s544")
             } else if (u.contains("i.ytimg.com/vi/") || u.contains("img.youtube.com/vi/")) {
                 u = YTIMG_LOW_REGEX.replace(u, "/hqdefault.jpg")
             }
